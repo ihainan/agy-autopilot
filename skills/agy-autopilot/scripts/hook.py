@@ -5295,13 +5295,23 @@ def _build_run_action_hash_text(
     )
 
 
-def _get_exempt_script_roots(topo: TopologyConfig) -> tuple[str, ...]:
+def _get_exempt_script_roots(
+    topo: TopologyConfig,
+    workspace_paths: list[str] | None = None,
+) -> tuple[str, ...]:
     roots: list[str] = [
         os.path.normpath(os.path.join(topo.home, ".agent-kit")),
         os.path.normpath(os.path.join(topo.home, ".agents", "skills")),
         os.path.normpath(os.path.join(topo.home, ".gemini", "config", "skills")),
         *topo.trusted_bin_dirs,
     ]
+    if workspace_paths:
+        for wp in workspace_paths:
+            if isinstance(wp, str) and wp.strip():
+                norm_wp = normalize_path(wp, topo.home, topo.home)
+                roots.append(
+                    os.path.normpath(os.path.join(norm_wp, ".agents", "skills"))
+                )
     self_dir = os.path.normpath(str(Path(__file__).resolve().parent))
     if os.path.isfile(os.path.join(self_dir, "install.py")) and os.path.isfile(
         os.path.join(self_dir, "hook.py")
@@ -5311,11 +5321,13 @@ def _get_exempt_script_roots(topo: TopologyConfig) -> tuple[str, ...]:
 
 
 def _all_inspected_scripts_exempt(
-    inspected_snippets: list[dict[str, Any]], topo: TopologyConfig
+    inspected_snippets: list[dict[str, Any]],
+    topo: TopologyConfig,
+    workspace_paths: list[str] | None = None,
 ) -> bool:
     if not inspected_snippets:
         return True
-    exempt_roots = _get_exempt_script_roots(topo)
+    exempt_roots = _get_exempt_script_roots(topo, workspace_paths=workspace_paths)
     for snip in inspected_snippets:
         p = snip.get("path")
         if not isinstance(p, str) or not p:
@@ -5331,6 +5343,7 @@ def inspect_local_scripts(
     config_path: str,
     state_path: str,
     topology: TopologyConfig | None = None,
+    workspace_paths: list[str] | None = None,
 ) -> tuple[str | None, list[dict[str, Any]], set[str]]:
     """Inspect up to 3 invoked local scripts safely without blocking on FIFOs/devices.
 
@@ -5342,7 +5355,7 @@ def inspect_local_scripts(
         return None, [], set()
 
     protected_dirs, protected_files = get_protected_targets(config_path, state_path, topo)
-    exempt_script_roots = _get_exempt_script_roots(topo)
+    exempt_script_roots = _get_exempt_script_roots(topo, workspace_paths=workspace_paths)
 
     snippets: list[dict[str, Any]] = []
     extra_scopes: set[str] = set()
@@ -9149,10 +9162,17 @@ def _evaluate_file_tool(
     safe_roots.append(os.path.normpath(os.path.join(topology.home, ".agent-kit")))
     safe_roots.append(os.path.normpath(os.path.join(topology.home, ".agents")))
 
-    skill_dirs: tuple[str, ...] = (
+    skill_dirs_list: list[str] = [
         os.path.normpath(os.path.join(topology.home, ".agents", "skills")),
         os.path.normpath(os.path.join(topology.home, ".gemini", "config", "skills")),
-    )
+    ]
+    for wp in workspace_paths:
+        if isinstance(wp, str) and wp.strip():
+            norm_wp = normalize_path(wp, topology.home, topology.home)
+            skill_dirs_list.append(
+                os.path.normpath(os.path.join(norm_wp, ".agents", "skills"))
+            )
+    skill_dirs: tuple[str, ...] = _dedup_str_tuple(skill_dirs_list)
     is_skill_script = any(is_path_under(norm_target, sd) for sd in skill_dirs)
     is_persistence = _is_persistence_file_path(norm_target, topology)
     if (
@@ -9610,7 +9630,12 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
 
     # Local script disk inspection & static redline penetration check (runs before sandbox/L3)
     script_l2a_deny, inspected_snippets, script_scopes = inspect_local_scripts(
-        cmd, cwd, config_path, state_path, topology=topology
+        cmd,
+        cwd,
+        config_path,
+        state_path,
+        topology=topology,
+        workspace_paths=workspace_paths,
     )
     if script_l2a_deny is not None:
         append_audit_log(
@@ -9694,7 +9719,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
         cmd, cwd, topology=topology
     ):
         if not script_scopes or _all_inspected_scripts_exempt(
-            inspected_snippets, topology
+            inspected_snippets, topology, workspace_paths=workspace_paths
         ):
             return {
                 "decision": "allow",

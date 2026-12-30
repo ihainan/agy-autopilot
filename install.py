@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import getpass
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -18,12 +20,60 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
+import warnings
 from pathlib import Path
 from typing import Any
 
 HOOK_KEY = "agy-autopilot"
 LEGACY_HOOK_KEY = "agy-3layer-classifier"
+
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "deepseek": {
+        "name": "deepseek",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-chat",
+        "extra_body": {"thinking": {"type": "disabled"}},
+        "default_key_env": "DEEPSEEK_API_KEY",
+        "requires_key": True,
+    },
+    "openrouter": {
+        "name": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "deepseek/deepseek-chat-v3-0324",
+        "extra_body": {"reasoning": {"enabled": False}},
+        "default_key_env": "OPENROUTER_API_KEY",
+        "requires_key": True,
+    },
+    "openai": {
+        "name": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4.1-mini",
+        "extra_body": {},
+        "default_key_env": "OPENAI_API_KEY",
+        "requires_key": True,
+    },
+    "local": {
+        "name": "local",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "model": "local-model",
+        "extra_body": {},
+        "default_key_env": "",
+        "requires_key": False,
+    },
+}
+
+DETECTED_ENV_KEY_CANDIDATES: tuple[str, ...] = (
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+)
+
+CUSTOM_RULES_KEYS: tuple[str, ...] = ("allow", "soft_deny", "hard_deny")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HOOK_MOD_CACHE: dict[str, Any] = {}
 
 REQUIRED_HOOK_TOOLS: tuple[str, ...] = (
     "run_command",
@@ -1052,6 +1102,464 @@ def merge_topology_into_classifier_config(
     return new_cfg, summary
 
 
+class ProviderVerificationError(RuntimeError):
+    """Raised when pre-install --verify fails against one or more enabled providers."""
+
+    def __init__(self, result: dict[str, Any], message: str | None = None) -> None:
+        self.result = result
+        if message is None:
+            errs = [
+                f"{p.get('name', 'provider')}: {p.get('error') or 'verification failed'}"
+                for p in result.get("providers", [])
+                if not p.get("ok")
+            ]
+            detail = "; ".join(errs) if errs else str(result.get("error") or "verification failed")
+            message = f"Provider verification failed: {detail}"
+        super().__init__(message)
+
+
+def _load_hook_module(hook_src_path: Path | None = None) -> Any:
+    """Dynamically load sibling hook.py without writing __pycache__ bytecode."""
+    src = (hook_src_path if hook_src_path is not None else default_hook_src_path()).resolve()
+    key = str(src)
+    cached = _HOOK_MOD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    existing_hook = sys.modules.get("hook")
+    existing_file = getattr(existing_hook, "__file__", None) if existing_hook is not None else None
+    if existing_file and Path(existing_file).resolve() == src:
+        _HOOK_MOD_CACHE[key] = existing_hook
+        return existing_hook
+    if not src.is_file():
+        raise FileNotFoundError(f"Hook source missing: {src}")
+    mod_name = f"_agy_autopilot_hook_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(src))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load hook module from {src}")
+    mod = importlib.util.module_from_spec(spec)
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
+    _HOOK_MOD_CACHE[key] = mod
+    return mod
+
+
+def _detect_env_keys() -> list[str]:
+    """Return names (never values) of known provider API key env vars currently set."""
+    return [k for k in DETECTED_ENV_KEY_CANDIDATES if os.environ.get(k, "").strip()]
+
+
+def _validate_base_url(raw_url: str) -> str:
+    cleaned = str(raw_url or "").strip()
+    parts = urllib.parse.urlsplit(cleaned)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            "Invalid --base-url: must be an http:// or https:// URL with a hostname."
+        )
+    return cleaned
+
+
+def _resolve_api_key_from_env(env_name: str, *, flag_name: str = "--api-key-env") -> str:
+    name = str(env_name or "").strip()
+    if not name or not _ENV_VAR_NAME_RE.match(name):
+        raise ValueError(
+            f"Invalid environment variable name for {flag_name} "
+            "(pass the variable name such as DEEPSEEK_API_KEY, not a plaintext key)."
+        )
+    val = os.environ.get(name, "").strip()
+    if not val:
+        raise ValueError(f"Environment variable {name!r} is not set or empty.")
+    return val
+
+
+def _read_api_key_from_file(path: Path) -> str:
+    """Read a single-line API key from a 0600 regular file using O_NOFOLLOW."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"API key file not found: {path}") from exc
+    except OSError as exc:
+        raise ValueError(
+            f"Unable to securely open API key file (symlinks are refused): {path}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"API key file must be a regular file: {path}")
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & 0o077) != 0:
+            raise ValueError(
+                f"API key file permissions too open ({oct(mode)}, expected 0600): {path}"
+            )
+        raw = os.read(fd, 8192)
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"API key file must be UTF-8 text: {path}") from exc
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise ValueError(
+            f"API key file must contain exactly one non-empty line: {path}"
+        )
+    return lines[0]
+
+
+def merge_custom_rules_into_classifier_config(
+    cfg_data: dict[str, Any], rules_patch: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate and merge custom_rules ({allow, soft_deny, hard_deny}) into classifier config."""
+    if not isinstance(cfg_data, dict):
+        raise ValueError("Classifier config root must be a JSON object")
+    if not isinstance(rules_patch, dict):
+        raise ValueError("Custom rules file must contain a JSON object")
+
+    validated: dict[str, list[str]] = {}
+    for key, val in rules_patch.items():
+        if key not in CUSTOM_RULES_KEYS:
+            raise ValueError(
+                f"Unsupported custom_rules field: {key!r} "
+                "(allowed keys: allow, soft_deny, hard_deny)"
+            )
+        if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+            raise ValueError(f"custom_rules.{key} must be a list of strings")
+        validated[key] = _dedup_preserve_order(
+            [item.strip() for item in val if item.strip()]
+        )
+
+    new_cfg = json.loads(json.dumps(cfg_data))
+    existing_raw = new_cfg.get("custom_rules")
+    merged: dict[str, list[str]] = {k: [] for k in CUSTOM_RULES_KEYS}
+    if isinstance(existing_raw, dict):
+        for k in CUSTOM_RULES_KEYS:
+            ev = existing_raw.get(k)
+            if isinstance(ev, list):
+                merged[k] = _dedup_preserve_order(
+                    [item.strip() for item in ev if isinstance(item, str) and item.strip()]
+                )
+    for k, v in validated.items():
+        merged[k] = v
+    new_cfg["custom_rules"] = merged
+
+    summary = {
+        "merged": True,
+        "updated_sections": sorted(validated.keys()),
+        "counts": {k: len(merged[k]) for k in CUSTOM_RULES_KEYS},
+    }
+    return new_cfg, summary
+
+
+def _bootstrap_default_config(
+    *, hook_src_path: Path, keep_default_extra_body: bool
+) -> dict[str, Any]:
+    hook_mod = _load_hook_module(hook_src_path)
+    cfg = json.loads(json.dumps(hook_mod.DEFAULT_CONFIG))
+    cfg["topology"] = {}
+    cfg["custom_rules"] = {"allow": [], "soft_deny": [], "hard_deny": []}
+    cfg["fallback_providers"] = []
+    if not keep_default_extra_body:
+        cfg["extra_body"] = {}
+    return cfg
+
+
+def _normalize_url_for_compare(raw_url: str) -> str:
+    return str(raw_url or "").strip().rstrip("/").lower()
+
+
+def _get_existing_primary_base_url(cfg_data: dict[str, Any] | None) -> str:
+    if not isinstance(cfg_data, dict):
+        return ""
+    provs = cfg_data.get("providers")
+    if isinstance(provs, list) and len(provs) > 0 and isinstance(provs[0], dict):
+        p0_url = str(provs[0].get("base_url", "") or "").strip()
+        if p0_url:
+            return _normalize_url_for_compare(p0_url)
+    return _normalize_url_for_compare(str(cfg_data.get("base_url", "") or ""))
+
+
+def _prompt_secret_tty(prompt: str) -> str:
+    """Prompt for a secret with hidden echo; abort if terminal would fall back to plaintext."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt).strip()
+        except getpass.GetPassWarning as exc:
+            raise RuntimeError(
+                "Terminal cannot disable echo for hidden API key entry; refusing to fall back to plaintext input."
+            ) from exc
+
+
+def _apply_primary_provider_options(
+    cfg_data: dict[str, Any],
+    *,
+    preset: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    initialized_new: bool = False,
+    dry_run: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply preset, base_url, model, and api_key to primary provider without exposing api_key."""
+    if preset is not None and preset not in PROVIDER_PRESETS:
+        raise ValueError(
+            f"Unknown preset {preset!r} (choose from: {', '.join(PROVIDER_PRESETS.keys())})"
+        )
+    cleaned_url = _validate_base_url(base_url) if base_url is not None else None
+    cleaned_model: str | None = None
+    if model is not None:
+        cleaned_model = str(model).strip()
+        if not cleaned_model:
+            raise ValueError("--model must be a non-empty string.")
+
+    new_cfg = json.loads(json.dumps(cfg_data))
+    new_cfg.setdefault("enabled", True)
+
+    old_base_norm = "" if initialized_new else _get_existing_primary_base_url(cfg_data)
+    candidate_base_url = (
+        cleaned_url
+        if cleaned_url is not None
+        else (PROVIDER_PRESETS[preset]["base_url"] if preset is not None else old_base_norm)
+    )
+    new_base_norm = _normalize_url_for_compare(candidate_base_url)
+    endpoint_changed = bool(old_base_norm and new_base_norm and old_base_norm != new_base_norm)
+
+    touched_fields: dict[str, Any] = {}
+    if preset is not None:
+        pinfo = PROVIDER_PRESETS[preset]
+        touched_fields["name"] = pinfo["name"]
+        touched_fields["base_url"] = pinfo["base_url"]
+        touched_fields["model"] = pinfo["model"]
+        touched_fields["extra_body"] = json.loads(json.dumps(pinfo["extra_body"]))
+    if cleaned_url is not None:
+        touched_fields["base_url"] = cleaned_url
+    if cleaned_model is not None:
+        touched_fields["model"] = cleaned_model
+    if any(x is not None for x in (preset, cleaned_url, cleaned_model)):
+        touched_fields["enabled"] = True
+
+    if api_key is not None:
+        touched_fields["api_key"] = api_key
+    elif preset == "local":
+        touched_fields["api_key"] = ""
+    elif endpoint_changed:
+        touched_fields["api_key"] = ""
+        if not dry_run:
+            raise ValueError(
+                "Changing provider base_url requires supplying a new API key (--api-key-env, --api-key-file, or --prompt-key)."
+            )
+
+    for k, v in touched_fields.items():
+        new_cfg[k] = json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v
+
+    if (
+        isinstance(new_cfg.get("providers"), list)
+        and len(new_cfg["providers"]) > 0
+        and isinstance(new_cfg["providers"][0], dict)
+    ):
+        for k, v in touched_fields.items():
+            new_cfg["providers"][0][k] = (
+                json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v
+            )
+
+    summary = {
+        "updated": bool(touched_fields or initialized_new),
+        "initialized_new": initialized_new,
+        "preset": preset,
+        "name": str(new_cfg.get("name", "primary") or "primary"),
+        "base_url": _sanitize_url_for_summary(str(new_cfg.get("base_url", "") or "")),
+        "model": str(new_cfg.get("model", "") or ""),
+        "has_api_key": bool(str(new_cfg.get("api_key", "") or "").strip()),
+    }
+    return new_cfg, summary
+
+
+def _sanitize_verify_error(exc: Exception, api_key: str) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        raw_msg = f"HTTP {exc.code}: {exc.reason}"
+    elif isinstance(exc, urllib.error.URLError):
+        raw_msg = f"URL error: {exc.reason}"
+    else:
+        raw_msg = str(exc) or exc.__class__.__name__
+    if api_key and api_key in raw_msg:
+        raw_msg = raw_msg.replace(api_key, "***")
+    raw_msg = _URL_IN_RULE_RE.sub(lambda m: _sanitize_url_for_summary(m.group(0)), raw_msg)
+    return mask_secrets(raw_msg)[:240]
+
+
+def verify_providers(
+    cfg_data: dict[str, Any],
+    *,
+    hook_src_path: Path | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Run a minimal privacy-free online probe against each enabled provider using hook.py's 3-state parser."""
+    hook_mod = _load_hook_module(hook_src_path)
+    providers = hook_mod.normalize_providers(cfg_data)
+    if not providers:
+        return {
+            "ok": False,
+            "providers": [],
+            "error": "No enabled providers configured (set base_url/model or use --preset).",
+        }
+
+    probe_topo = hook_mod.resolve_topology({}, home="/home/user")
+    probe_conv_ctx = {
+        "recent_user_turns": ["#T0_CURRENT: check repository git status"],
+        "pre_user_proposal_anchor": [],
+        "subagent_task_brief": "",
+        "recent_tool_calls": [],
+    }
+
+    results: list[dict[str, Any]] = []
+    for prov in providers:
+        name = str(prov.get("name", "primary") or "primary")
+        model = str(prov.get("model", "") or "")
+        raw_url = str(prov.get("base_url", "") or "")
+        safe_url = _sanitize_url_for_summary(raw_url)
+        api_key = str(prov.get("api_key", "") or "")
+        eff_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else max(float(prov.get("timeout_seconds", 3.2)), 8.0)
+        )
+        t0 = time.monotonic()
+        try:
+            verdict, _reason, _rule = hook_mod._call_layer3_llm(
+                provider_cfg=prov,
+                cmd="git status",
+                cwd="/home/user/project",
+                workspace_paths=["/home/user/project"],
+                is_subagent=False,
+                conv_ctx=probe_conv_ctx,
+                high_impact_scopes=set(),
+                human_approved_grants=[],
+                effective_timeout=eff_timeout,
+                topology=probe_topo,
+                tool_name="run_command",
+                mask_outbound=True,
+                custom_rules=None,
+            )
+            latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+            if verdict not in ("allow", "soft_deny", "hard_deny"):
+                raise ValueError(f"Unexpected verdict: {verdict!r}")
+            results.append(
+                {
+                    "name": name,
+                    "model": model,
+                    "base_url": safe_url,
+                    "ok": True,
+                    "latency_ms": latency_ms,
+                    "verdict": verdict,
+                    "error": None,
+                }
+            )
+        except Exception as exc:
+            latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+            results.append(
+                {
+                    "name": name,
+                    "model": model,
+                    "base_url": safe_url,
+                    "ok": False,
+                    "latency_ms": latency_ms,
+                    "verdict": None,
+                    "error": _sanitize_verify_error(exc, api_key),
+                }
+            )
+
+    all_ok = len(results) > 0 and all(item["ok"] for item in results)
+    return {
+        "ok": all_ok,
+        "providers": results,
+    }
+
+
+def verify_installed_config(
+    *,
+    home: Path,
+    config_dir: Path | None = None,
+    local_dir: Path | None = None,
+    hook_src_path: Path | None = None,
+    honor_env: bool | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Standalone --verify against the currently configured config.json (or legacy fallback)."""
+    paths = default_paths_for_home(home, config_dir, local_dir=local_dir, honor_env=honor_env)
+    effective_src = hook_src_path if hook_src_path is not None else paths["hook_src_path"]
+    cfg_path = paths["classifier_config_path"]
+    legacy_cfg_path = paths["legacy_classifier_config_path"]
+
+    use_env = _should_honor_env(paths["home"], honor_env)
+    reg_env = _extract_registered_hook_env(paths["hooks_json_path"])
+    has_env_cfg = bool(
+        os.environ.get("AGY_AUTOPILOT_CONFIG", "").strip()
+        or os.environ.get("AGY_CLASSIFIER_CONFIG", "").strip()
+    )
+    if (
+        config_dir is None
+        and local_dir is None
+        and not (use_env and has_env_cfg)
+        and "AGY_AUTOPILOT_CONFIG" in reg_env
+    ):
+        cfg_path = Path(os.path.realpath(os.path.expanduser(reg_env["AGY_AUTOPILOT_CONFIG"])))
+
+    default_new_cfg = paths["home"] / ".config" / "agy-autopilot" / "config.json"
+    effective_cfg_path = cfg_path
+    if (
+        cfg_path == default_new_cfg
+        and not cfg_path.exists()
+        and not cfg_path.is_symlink()
+        and legacy_cfg_path.is_file()
+    ):
+        effective_cfg_path = legacy_cfg_path
+
+    if dry_run:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "dry_run",
+            "config_path": str(effective_cfg_path),
+            "providers": [],
+        }
+
+    if not effective_cfg_path.is_file():
+        return {
+            "ok": False,
+            "config_path": str(effective_cfg_path),
+            "providers": [],
+            "error": f"Classifier config not found: {effective_cfg_path}",
+        }
+    try:
+        cfg_obj = json.loads(effective_cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "config_path": str(effective_cfg_path),
+            "providers": [],
+            "error": f"Failed to parse {effective_cfg_path}: {exc}",
+        }
+    if not isinstance(cfg_obj, dict):
+        return {
+            "ok": False,
+            "config_path": str(effective_cfg_path),
+            "providers": [],
+            "error": f"Classifier config root must be a JSON object: {effective_cfg_path}",
+        }
+
+    res = verify_providers(cfg_obj, hook_src_path=effective_src)
+    res["config_path"] = str(effective_cfg_path)
+    return res
+
+
 def atomic_write_bytes(target: Path, content: bytes, mode: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -1270,6 +1778,13 @@ def apply_install(
     openrouter_fallback_path: Path | None = None,
     explicit_fallback: bool = False,
     topology_file_path: Path | None = None,
+    custom_rules_file_path: Path | None = None,
+    preset: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    fallback_api_key: str | None = None,
+    verify: bool = False,
     home: Path | None = None,
     config_dir: Path | None = None,
     local_dir: Path | None = None,
@@ -1282,8 +1797,14 @@ def apply_install(
     effective_src = hook_src_path if hook_src_path is not None else default_hook_src_path()
     if not effective_src.is_file():
         raise FileNotFoundError(f"Hook source missing: {effective_src}")
-    if not settings_path.is_file():
-        raise FileNotFoundError(f"settings.json missing: {settings_path}")
+    if preset is not None and preset not in PROVIDER_PRESETS:
+        raise ValueError(
+            f"Unknown preset {preset!r} (choose from: {', '.join(PROVIDER_PRESETS.keys())})"
+        )
+    if base_url is not None:
+        _validate_base_url(base_url)
+    if model is not None and not str(model).strip():
+        raise ValueError("--model must be a non-empty string.")
 
     resolved_home, resolved_cfg_dir = _infer_home_and_config_dir(
         home, config_dir, local_dir, settings_path, classifier_config_path
@@ -1313,9 +1834,18 @@ def apply_install(
         else (resolved_home / ".config" / "agent-kit" / "local" / "agy-classifier.json")
     )
 
-    def _validate_and_load_classifier_cfg() -> tuple[dict[str, Any] | None, bool, bool, bool, bool]:
+    wants_primary_update = any(x is not None for x in (preset, base_url, model, api_key))
+    can_bootstrap_new_cfg = (preset is not None) or (
+        base_url is not None and model is not None
+    )
+
+    def _validate_and_load_classifier_cfg() -> tuple[
+        dict[str, Any] | None, bool, bool, bool, bool, bool, bool
+    ]:
         merge_topo = topology_file_path is not None
+        merge_custom_rules = custom_rules_file_path is not None
         imported_legacy = False
+        initialized_new = False
         loaded_base: dict[str, Any] | None = None
 
         if classifier_config_path is not None and classifier_config_path.is_file():
@@ -1349,6 +1879,16 @@ def apply_install(
                 )
             loaded_base = legacy_obj
             imported_legacy = True
+        elif classifier_config_path is not None and can_bootstrap_new_cfg:
+            loaded_base = _bootstrap_default_config(
+                hook_src_path=effective_src,
+                keep_default_extra_body=(preset is not None),
+            )
+            initialized_new = True
+        elif wants_primary_update:
+            raise ValueError(
+                "Initializing a new config.json requires --preset or both --base-url and --model."
+            )
 
         if explicit_fallback:
             merge_fb = True
@@ -1359,38 +1899,79 @@ def apply_install(
                 and openrouter_fallback_path is not None
                 and openrouter_fallback_path.is_file()
             )
-        update_cfg = imported_legacy or merge_fb or merge_topo
+        if fallback_api_key is not None and not merge_fb:
+            raise ValueError("--fallback-api-key-env requires --fallback-file.")
+
+        update_cfg = (
+            initialized_new
+            or imported_legacy
+            or wants_primary_update
+            or merge_fb
+            or merge_topo
+            or merge_custom_rules
+        )
 
         if merge_fb and openrouter_fallback_path is None:
             raise FileNotFoundError(
                 f"Fallback provider file missing: {openrouter_fallback_path}"
             )
-        if (merge_fb or merge_topo) and classifier_config_path is None:
+        if (merge_fb or merge_topo or merge_custom_rules or wants_primary_update) and classifier_config_path is None:
             raise FileNotFoundError(
                 f"Classifier config missing: {classifier_config_path}"
             )
-        if (merge_fb or merge_topo) and loaded_base is None:
+        if (merge_fb or merge_topo or merge_custom_rules) and loaded_base is None:
             raise FileNotFoundError(
                 f"Classifier config missing: {classifier_config_path}"
             )
 
-        return loaded_base, merge_fb, merge_topo, update_cfg, imported_legacy
-
-    if dry_run:
-        settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
-        hooks_data = (
-            json.loads(hooks_json_path.read_text(encoding="utf-8"))
-            if hooks_json_path.is_file()
-            else {}
+        return (
+            loaded_base,
+            merge_fb,
+            merge_topo,
+            merge_custom_rules,
+            update_cfg,
+            imported_legacy,
+            initialized_new,
         )
-        (
-            cfg_data,
-            should_merge_fallback,
-            should_merge_topology,
-            _,
-            imported_legacy_cfg,
-        ) = _validate_and_load_classifier_cfg()
+
+    def _prepare_candidate_config(
+        cfg_data: dict[str, Any] | None,
+        *,
+        should_merge_fallback: bool,
+        should_merge_topology: bool,
+        should_merge_custom_rules: bool,
+        initialized_new_cfg: bool,
+        imported_legacy_cfg: bool,
+    ) -> tuple[
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+    ]:
         working_cfg = cfg_data
+        new_cfg: dict[str, Any] | None = (
+            json.loads(json.dumps(cfg_data))
+            if ((imported_legacy_cfg or initialized_new_cfg) and cfg_data is not None)
+            else None
+        )
+        primary_summary: dict[str, Any] = {
+            "updated": False,
+            "initialized_new": initialized_new_cfg,
+        }
+        if (wants_primary_update or initialized_new_cfg) and working_cfg is not None:
+            working_cfg, primary_summary = _apply_primary_provider_options(
+                working_cfg,
+                preset=preset,
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                initialized_new=initialized_new_cfg,
+                dry_run=dry_run,
+            )
+            new_cfg = working_cfg
+
         fallback_summary: dict[str, Any] = {"merged": False}
         if should_merge_fallback and openrouter_fallback_path is not None:
             if working_cfg is None:
@@ -1398,7 +1979,12 @@ def apply_install(
                     f"Classifier config must be a JSON object: {classifier_config_path}"
                 )
             fb_data = json.loads(openrouter_fallback_path.read_text(encoding="utf-8"))
+            if isinstance(fb_data, dict) and fallback_api_key is not None:
+                fb_data = dict(fb_data)
+                fb_data["api_key"] = fallback_api_key
             working_cfg, fallback_summary = build_updated_classifier_config(working_cfg, fb_data)
+            new_cfg = working_cfg
+
         topology_summary: dict[str, Any] = {"merged": False}
         if should_merge_topology and topology_file_path is not None:
             if working_cfg is None:
@@ -1409,6 +1995,64 @@ def apply_install(
             working_cfg, topology_summary = merge_topology_into_classifier_config(
                 working_cfg, topo_data
             )
+            new_cfg = working_cfg
+
+        custom_rules_summary: dict[str, Any] = {"merged": False}
+        if should_merge_custom_rules and custom_rules_file_path is not None:
+            if working_cfg is None:
+                raise ValueError(
+                    f"Classifier config must be a JSON object: {classifier_config_path}"
+                )
+            rules_data = json.loads(custom_rules_file_path.read_text(encoding="utf-8"))
+            working_cfg, custom_rules_summary = merge_custom_rules_into_classifier_config(
+                working_cfg, rules_data
+            )
+            new_cfg = working_cfg
+
+        return (
+            working_cfg,
+            new_cfg,
+            primary_summary,
+            fallback_summary,
+            topology_summary,
+            custom_rules_summary,
+        )
+
+    if dry_run:
+        settings_data = (
+            json.loads(settings_path.read_text(encoding="utf-8"))
+            if settings_path.is_file()
+            else {}
+        )
+        hooks_data = (
+            json.loads(hooks_json_path.read_text(encoding="utf-8"))
+            if hooks_json_path.is_file()
+            else {}
+        )
+        (
+            cfg_data,
+            should_merge_fallback,
+            should_merge_topology,
+            should_merge_custom_rules,
+            _,
+            imported_legacy_cfg,
+            initialized_new_cfg,
+        ) = _validate_and_load_classifier_cfg()
+        (
+            working_cfg,
+            _,
+            primary_summary,
+            fallback_summary,
+            topology_summary,
+            custom_rules_summary,
+        ) = _prepare_candidate_config(
+            cfg_data,
+            should_merge_fallback=should_merge_fallback,
+            should_merge_topology=should_merge_topology,
+            should_merge_custom_rules=should_merge_custom_rules,
+            initialized_new_cfg=initialized_new_cfg,
+            imported_legacy_cfg=imported_legacy_cfg,
+        )
         extra_allow = _extract_extra_allow_rules(working_cfg)
         _, settings_summary = build_updated_settings(
             settings_data,
@@ -1427,15 +2071,17 @@ def apply_install(
             state_path=resolved_state,
             audit_log_path=resolved_audit,
         )
-        return {
+        out_dry: dict[str, Any] = {
             "mode": "dry_run",
             "settings_path": str(settings_path),
             "hooks_json_path": str(hooks_json_path),
             "hook_bin_path": str(hook_bin_path),
             "hook_src_path": str(effective_src),
             "settings_summary": settings_summary,
+            "primary_summary": primary_summary,
             "fallback_summary": fallback_summary,
             "topology_summary": topology_summary,
+            "custom_rules_summary": custom_rules_summary,
             "migration": {
                 "imported_legacy_config": imported_legacy_cfg,
                 "removed_legacy_hook_entry": had_legacy_entry,
@@ -1444,9 +2090,59 @@ def apply_install(
             "active_hooks": list(new_hooks.keys()),
             "registered_events": ["PreToolUse", "PostToolUse"],
         }
+        if verify:
+            out_dry["verify"] = {
+                "ok": None,
+                "skipped": True,
+                "reason": "dry_run",
+                "providers": [],
+            }
+        return out_dry
+
+    pre_verify_cfg: dict[str, Any] | None = None
+    verify_res: dict[str, Any] | None = None
+    if verify:
+        (
+            pre_cfg_data,
+            pre_merge_fb,
+            pre_merge_topo,
+            pre_merge_cr,
+            _,
+            pre_imported_legacy,
+            pre_init_new,
+        ) = _validate_and_load_classifier_cfg()
+        (
+            pre_verify_cfg,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) = _prepare_candidate_config(
+            pre_cfg_data,
+            should_merge_fallback=pre_merge_fb,
+            should_merge_topology=pre_merge_topo,
+            should_merge_custom_rules=pre_merge_cr,
+            initialized_new_cfg=pre_init_new,
+            imported_legacy_cfg=pre_imported_legacy,
+        )
+        if pre_verify_cfg is None:
+            verify_res = {
+                "ok": False,
+                "providers": [],
+                "error": f"Classifier config not found for --verify: {classifier_config_path}",
+            }
+            raise ProviderVerificationError(verify_res)
+        verify_res = verify_providers(pre_verify_cfg, hook_src_path=effective_src)
+        if not verify_res.get("ok"):
+            raise ProviderVerificationError(verify_res)
 
     with InstallerLock(backup_root, settings_path):
-        settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings_data = (
+            json.loads(settings_path.read_text(encoding="utf-8"))
+            if settings_path.is_file()
+            else {}
+        )
         hooks_data = (
             json.loads(hooks_json_path.read_text(encoding="utf-8"))
             if hooks_json_path.is_file()
@@ -1456,33 +2152,38 @@ def apply_install(
             cfg_data,
             should_merge_fallback,
             should_merge_topology,
+            should_merge_custom_rules,
             should_update_classifier_cfg,
             imported_legacy_cfg,
+            initialized_new_cfg,
         ) = _validate_and_load_classifier_cfg()
-        new_cfg: dict[str, Any] | None = (
-            json.loads(json.dumps(cfg_data)) if (imported_legacy_cfg and cfg_data is not None) else None
+        (
+            working_cfg,
+            new_cfg,
+            primary_summary,
+            fallback_summary,
+            topology_summary,
+            custom_rules_summary,
+        ) = _prepare_candidate_config(
+            cfg_data,
+            should_merge_fallback=should_merge_fallback,
+            should_merge_topology=should_merge_topology,
+            should_merge_custom_rules=should_merge_custom_rules,
+            initialized_new_cfg=initialized_new_cfg,
+            imported_legacy_cfg=imported_legacy_cfg,
         )
-        working_cfg = cfg_data
-        fallback_summary = {"merged": False}
-        if should_merge_fallback and openrouter_fallback_path is not None:
+
+        if verify and working_cfg != pre_verify_cfg:
             if working_cfg is None:
-                raise ValueError(
-                    f"Classifier config must be a JSON object: {classifier_config_path}"
-                )
-            fb_data = json.loads(openrouter_fallback_path.read_text(encoding="utf-8"))
-            working_cfg, fallback_summary = build_updated_classifier_config(working_cfg, fb_data)
-            new_cfg = working_cfg
-        topology_summary = {"merged": False}
-        if should_merge_topology and topology_file_path is not None:
-            if working_cfg is None:
-                raise ValueError(
-                    f"Classifier config must be a JSON object: {classifier_config_path}"
-                )
-            topo_data = json.loads(topology_file_path.read_text(encoding="utf-8"))
-            working_cfg, topology_summary = merge_topology_into_classifier_config(
-                working_cfg, topo_data
-            )
-            new_cfg = working_cfg
+                verify_res = {
+                    "ok": False,
+                    "providers": [],
+                    "error": f"Classifier config not found for --verify: {classifier_config_path}",
+                }
+                raise ProviderVerificationError(verify_res)
+            verify_res = verify_providers(working_cfg, hook_src_path=effective_src)
+            if not verify_res.get("ok"):
+                raise ProviderVerificationError(verify_res)
 
         extra_allow = _extract_extra_allow_rules(working_cfg)
         new_settings, settings_summary = build_updated_settings(
@@ -1578,7 +2279,12 @@ def apply_install(
                 eff_legacy_hook_bin.unlink(missing_ok=True)
                 written_keys.append("legacy_hook_bin")
 
-            settings_mode = stat.S_IMODE(settings_path.stat().st_mode)
+            settings_mode = (
+                stat.S_IMODE(settings_path.stat().st_mode)
+                if settings_path.is_file()
+                else 0o600
+            )
+            settings_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             atomic_write_json(settings_path, new_settings, settings_mode)
             written_keys.append("settings_json")
         except Exception:
@@ -1590,7 +2296,7 @@ def apply_install(
                 )
             raise
 
-        return {
+        out_apply: dict[str, Any] = {
             "mode": "apply",
             "backup_dir": str(bak_dir),
             "backed_up_prev_hook": targets_meta["hook_bin"]["existed"],
@@ -1599,14 +2305,19 @@ def apply_install(
             "active_hooks": list(new_hooks.keys()),
             "registered_events": ["PreToolUse", "PostToolUse"],
             "settings_summary": settings_summary,
+            "primary_summary": primary_summary,
             "fallback_summary": fallback_summary,
             "topology_summary": topology_summary,
+            "custom_rules_summary": custom_rules_summary,
             "migration": {
                 "imported_legacy_config": imported_legacy_cfg,
                 "removed_legacy_hook_entry": had_legacy_entry,
                 "removed_legacy_hook_bin": has_legacy_bin,
             },
         }
+        if verify_res is not None:
+            out_apply["verify"] = verify_res
+        return out_apply
 
 
 def rollback_install(
@@ -2501,6 +3212,7 @@ def agy_auto_status(
         "config_exists": config_exists,
         "config_enabled": config_enabled,
         "using_legacy_config": using_legacy_config,
+        "detected_env_keys": _detect_env_keys(),
         "providers": providers,
         "topology_summary": topology_summary,
         "audit_summary": audit_summary,
@@ -2607,6 +3319,8 @@ def _format_status_text(st: dict[str, Any]) -> str:
         f"settings_ask_count={st['settings_ask_count']} registered_events={','.join(st['registered_events']) or 'none'}",
         f"config_exists={st['config_exists']} config_enabled={st['config_enabled']}",
     ]
+    if st.get("detected_env_keys"):
+        lines.append(f"detected_env_keys={','.join(st['detected_env_keys'])}")
     if st["providers"]:
         for p in st["providers"]:
             lines.append(
@@ -2636,6 +3350,27 @@ def _format_status_text(st: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_verify_text(res: dict[str, Any]) -> str:
+    if res.get("skipped"):
+        return f"verify: SKIPPED ({res.get('reason', 'dry_run')})"
+    status_word = "OK" if res.get("ok") else "FAILED"
+    lines = [f"verify: {status_word}"]
+    if res.get("error"):
+        lines.append(f"  error: {res['error']}")
+    for p in res.get("providers", []):
+        if p.get("ok"):
+            lines.append(
+                f"  - [OK] {p['name']} ({p['model']} @ {p['base_url']}) "
+                f"verdict={p['verdict']} latency={p['latency_ms']}ms"
+            )
+        else:
+            lines.append(
+                f"  - [FAIL] {p['name']} ({p['model']} @ {p['base_url']}) "
+                f"latency={p['latency_ms']}ms error={p['error']}"
+            )
+    return "\n".join(lines)
+
+
 def _format_apply_text(res: dict[str, Any]) -> str:
     mode = res.get("mode", "apply")
     lines = [f"agy-autopilot {mode} succeeded"]
@@ -2650,6 +3385,13 @@ def _format_apply_text(res: dict[str, Any]) -> str:
         f"allow {ss['allow_count_before']} -> {ss['allow_count_after']}, "
         f"deny {ss['deny_count_before']} -> {ss['deny_count_after']}"
     )
+    ps = res.get("primary_summary") or {}
+    if ps.get("updated"):
+        action = "initialized" if ps.get("initialized_new") else "updated"
+        lines.append(
+            f"primary: {action} {ps.get('name', 'primary')} "
+            f"({ps.get('model', '')} @ {ps.get('base_url', '')}, key={'yes' if ps.get('has_api_key') else 'no'})"
+        )
     mig = res.get("migration") or {}
     if any(mig.values()):
         lines.append(
@@ -2666,27 +3408,64 @@ def _format_apply_text(res: dict[str, Any]) -> str:
     tp = res.get("topology_summary") or {}
     if tp.get("merged"):
         lines.append(f"topology: updated keys={','.join(tp.get('updated_keys', []))}")
+    cr = res.get("custom_rules_summary") or {}
+    if cr.get("merged"):
+        lines.append(f"custom_rules: updated sections={','.join(cr.get('updated_sections', []))}")
+    vr = res.get("verify")
+    if isinstance(vr, dict):
+        lines.append(_format_verify_text(vr))
     if mode == "apply":
         lines.append("Next step: restart Antigravity CLI (or run 'agy --resume') to load the updated hooks.")
     return "\n".join(lines)
 
 
+def _reject_plaintext_key_flags(argv: list[str], parser: argparse.ArgumentParser) -> None:
+    """Refuse plaintext --api-key / --fallback-api-key flags without echoing any argument value."""
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok == "--api-key" or tok.startswith("--api-key="):
+            parser.error(
+                "--api-key is intentionally disabled to prevent plaintext secrets from leaking into "
+                "shell history, process lists, or agent logs. Use --api-key-env ENV_NAME, "
+                "--api-key-file FILE (0600), or --prompt-key (interactive TTY) instead."
+            )
+        if tok == "--fallback-api-key" or tok.startswith("--fallback-api-key="):
+            parser.error(
+                "--fallback-api-key is intentionally disabled to prevent plaintext secrets from leaking. "
+                "Use --fallback-api-key-env ENV_NAME or --prompt-key (interactive TTY) instead."
+            )
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="install.py",
-        description="Install, inspect, roll back, or uninstall agy-autopilot for Antigravity CLI (agy).",
+        description="Install, configure, verify, inspect, roll back, or uninstall agy-autopilot for Antigravity CLI (agy).",
     )
     p.add_argument("--status", action="store_true", help="Show installation, provider, topology, and audit status.")
     p.add_argument("--logs", action="store_true", help="Read recent secret-masked decision audit log entries.")
+    p.add_argument("--verify", action="store_true", help="Probe configured or candidate LLM provider(s) for HTTP 200 and valid 3-state JSON verdict.")
     p.add_argument("--rollback", metavar="BACKUP_DIR", help="Atomically restore files from a backup directory.")
     p.add_argument("--uninstall", action="store_true", help="Uninstall agy-autopilot (restore pre-install backup or remove hook).")
     p.add_argument("--privacy-check", action="store_true", help="Scan repository text files for secrets, private IPs, or internal hosts.")
-    p.add_argument("--dry-run", action="store_true", help="Preview changes without modifying any files.")
+    p.add_argument("--dry-run", action="store_true", help="Preview changes without modifying any files or making network calls.")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
     p.add_argument("--home", metavar="DIR", help="Override target HOME directory (default: current user's HOME).")
     p.add_argument("--config-dir", metavar="DIR", help="Override config directory (default: ~/.config/agy-autopilot).")
+    p.add_argument(
+        "--preset",
+        choices=tuple(PROVIDER_PRESETS.keys()),
+        help="Initialize or update primary provider from a built-in preset (deepseek, openrouter, openai, local).",
+    )
+    p.add_argument("--base-url", metavar="URL", help="Set or override primary provider OpenAI-compatible base URL.")
+    p.add_argument("--model", metavar="MODEL", help="Set or override primary provider model name.")
+    p.add_argument("--api-key-env", metavar="ENV_NAME", help="Read primary provider API key from an environment variable (never logged).")
+    p.add_argument("--api-key-file", metavar="FILE", help="Read primary provider API key from a 0600 single-line file (O_NOFOLLOW).")
+    p.add_argument("--prompt-key", action="store_true", help="Prompt interactively for API key(s) with hidden TTY input (refuses non-TTY).")
     p.add_argument("--fallback-file", metavar="FILE", help="Merge a fallback provider JSON file into config.json.")
+    p.add_argument("--fallback-api-key-env", metavar="ENV_NAME", help="Read fallback provider API key from an environment variable for --fallback-file.")
     p.add_argument("--topology-file", metavar="FILE", help="Merge a workstation topology JSON file into config.json.")
+    p.add_argument("--custom-rules-file", metavar="FILE", help="Merge custom_rules JSON ({allow, soft_deny, hard_deny}) into config.json.")
     p.add_argument("--backup-root", metavar="DIR", help="Override backup directory root.")
     p.add_argument("--limit", type=int, default=30, help="Max log entries to return with --logs (default: 30).")
     p.add_argument("--event", default=None, help="Filter --logs by event name (e.g. L3_SOFT_DENY).")
@@ -2696,8 +3475,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_arg_parser()
-    args = parser.parse_args(argv)
+    _reject_plaintext_key_flags(raw_argv, parser)
+    args = parser.parse_args(raw_argv)
 
     modes_selected = sum(
         bool(x)
@@ -2705,6 +3486,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     if modes_selected > 1:
         parser.error("Choose at most one of --status, --logs, --rollback, --uninstall, or --privacy-check.")
+    if args.verify and modes_selected > 0:
+        parser.error("--verify cannot be combined with --status, --logs, --rollback, --uninstall, or --privacy-check.")
+
+    key_sources_selected = sum(
+        bool(x) for x in (args.api_key_env, args.api_key_file, args.prompt_key)
+    )
+    if key_sources_selected > 1:
+        parser.error("Choose at most one of --api-key-env, --api-key-file, or --prompt-key.")
 
     if args.privacy_check:
         res = privacy_check()
@@ -2808,6 +3597,134 @@ def main(argv: list[str] | None = None) -> int:
             print(f"agy-autopilot uninstall ({res.get('mode', '')}: {res.get('action', '')}) completed.")
         return 0
 
+    has_install_mutations = any(
+        bool(x)
+        for x in (
+            args.preset,
+            args.base_url,
+            args.model,
+            args.api_key_env,
+            args.api_key_file,
+            args.prompt_key,
+            args.fallback_file,
+            args.fallback_api_key_env,
+            args.topology_file,
+            args.custom_rules_file,
+        )
+    )
+    if args.verify and not has_install_mutations:
+        vr = verify_installed_config(
+            home=home_path,
+            config_dir=cfg_dir,
+            honor_env=honor_env,
+            dry_run=args.dry_run,
+        )
+        if args.as_json:
+            print(json.dumps(vr, ensure_ascii=False, indent=2))
+        else:
+            print(_format_verify_text(vr))
+        return 0 if vr.get("ok") else 1
+
+    install_cfg_path = paths["config_dir"] / "config.json"
+    legacy_cfg_env = os.environ.get("AGY_CLASSIFIER_CONFIG", "").strip()
+    eff_legacy_cfg = (
+        Path(os.path.realpath(os.path.expanduser(legacy_cfg_env)))
+        if (honor_env and legacy_cfg_env)
+        else paths["legacy_classifier_config_path"]
+    )
+
+    primary_api_key: str | None = None
+    fallback_api_key: str | None = None
+    try:
+        if args.api_key_env:
+            primary_api_key = _resolve_api_key_from_env(
+                args.api_key_env, flag_name="--api-key-env"
+            )
+        elif args.api_key_file:
+            primary_api_key = _read_api_key_from_file(
+                Path(os.path.abspath(os.path.expanduser(args.api_key_file)))
+            )
+        elif args.prompt_key:
+            if not sys.stdin.isatty():
+                raise RuntimeError(
+                    "--prompt-key requires an interactive terminal (TTY) so API keys never pass through non-interactive pipes or agent logs."
+                )
+            if not args.dry_run:
+                existing_cfg_obj: dict[str, Any] | None = None
+                existing_cfg_src = (
+                    install_cfg_path
+                    if install_cfg_path.is_file()
+                    else (eff_legacy_cfg if eff_legacy_cfg.is_file() else None)
+                )
+                if existing_cfg_src is not None:
+                    try:
+                        parsed_existing = json.loads(
+                            existing_cfg_src.read_text(encoding="utf-8")
+                        )
+                        if isinstance(parsed_existing, dict):
+                            existing_cfg_obj = parsed_existing
+                    except Exception:
+                        existing_cfg_obj = None
+                old_base_norm = _get_existing_primary_base_url(existing_cfg_obj)
+                cand_base = (
+                    args.base_url
+                    if args.base_url is not None
+                    else (
+                        PROVIDER_PRESETS[args.preset]["base_url"]
+                        if args.preset in PROVIDER_PRESETS
+                        else old_base_norm
+                    )
+                )
+                new_base_norm = _normalize_url_for_compare(cand_base)
+                endpoint_changed = bool(
+                    old_base_norm and new_base_norm and old_base_norm != new_base_norm
+                )
+                cfg_already_exists = existing_cfg_obj is not None
+                can_keep_existing = bool(
+                    cfg_already_exists and not endpoint_changed and args.preset != "local"
+                )
+                label = args.preset or args.model or "primary"
+                prompt_hint = " (press Enter to keep existing)" if can_keep_existing else ""
+                entered = _prompt_secret_tty(
+                    f"Enter primary API key ({label}){prompt_hint}: "
+                )
+                requires_key = (
+                    PROVIDER_PRESETS[args.preset]["requires_key"]
+                    if args.preset in PROVIDER_PRESETS
+                    else True
+                )
+                if entered:
+                    primary_api_key = entered
+                elif args.preset == "local":
+                    primary_api_key = None
+                elif endpoint_changed:
+                    raise ValueError(
+                        "Changing provider base_url requires supplying a new API key (--api-key-env, --api-key-file, or --prompt-key)."
+                    )
+                elif requires_key and not cfg_already_exists:
+                    raise ValueError("Primary API key cannot be empty.")
+
+        if args.fallback_api_key_env:
+            fallback_api_key = _resolve_api_key_from_env(
+                args.fallback_api_key_env, flag_name="--fallback-api-key-env"
+            )
+        elif args.prompt_key and not args.dry_run and args.fallback_file:
+            fb_p = Path(args.fallback_file).expanduser().resolve()
+            if fb_p.is_file():
+                try:
+                    fb_obj = json.loads(fb_p.read_text(encoding="utf-8"))
+                except Exception:
+                    fb_obj = None
+                if isinstance(fb_obj, dict) and not str(fb_obj.get("api_key", "") or "").strip():
+                    fb_entered = _prompt_secret_tty(
+                        "Enter fallback API key (press Enter to skip): "
+                    )
+                    if fb_entered:
+                        fallback_api_key = fb_entered
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        print(f"Error: {mask_secrets(str(exc))}", file=sys.stderr)
+        return 1
+
     fb_path = (
         Path(args.fallback_file).expanduser().resolve()
         if args.fallback_file
@@ -2818,30 +3735,58 @@ def main(argv: list[str] | None = None) -> int:
         if args.topology_file
         else None
     )
-    install_cfg_path = paths["config_dir"] / "config.json"
-    legacy_cfg_env = os.environ.get("AGY_CLASSIFIER_CONFIG", "").strip()
-    eff_legacy_cfg = (
-        Path(os.path.realpath(os.path.expanduser(legacy_cfg_env)))
-        if (honor_env and legacy_cfg_env)
-        else paths["legacy_classifier_config_path"]
+    custom_rules_path = (
+        Path(args.custom_rules_file).expanduser().resolve()
+        if args.custom_rules_file
+        else None
     )
-    res = apply_install(
-        settings_path=paths["settings_path"],
-        hooks_json_path=paths["hooks_json_path"],
-        hook_bin_path=paths["hook_bin_path"],
-        backup_root=backup_root,
-        classifier_config_path=install_cfg_path,
-        openrouter_fallback_path=fb_path,
-        explicit_fallback=bool(args.fallback_file),
-        topology_file_path=topo_path,
-        home=home_path,
-        config_dir=paths["config_dir"],
-        state_path=paths["state_path"],
-        audit_log_path=paths["audit_log_path"],
-        legacy_hook_bin_path=paths["legacy_hook_bin_path"],
-        legacy_classifier_config_path=eff_legacy_cfg,
-        dry_run=args.dry_run,
-    )
+    try:
+        res = apply_install(
+            settings_path=paths["settings_path"],
+            hooks_json_path=paths["hooks_json_path"],
+            hook_bin_path=paths["hook_bin_path"],
+            backup_root=backup_root,
+            classifier_config_path=install_cfg_path,
+            openrouter_fallback_path=fb_path,
+            explicit_fallback=bool(args.fallback_file),
+            topology_file_path=topo_path,
+            custom_rules_file_path=custom_rules_path,
+            preset=args.preset,
+            base_url=args.base_url,
+            model=args.model,
+            api_key=primary_api_key,
+            fallback_api_key=fallback_api_key,
+            verify=args.verify,
+            home=home_path,
+            config_dir=paths["config_dir"],
+            state_path=paths["state_path"],
+            audit_log_path=paths["audit_log_path"],
+            legacy_hook_bin_path=paths["legacy_hook_bin_path"],
+            legacy_classifier_config_path=eff_legacy_cfg,
+            dry_run=args.dry_run,
+        )
+    except ProviderVerificationError as exc:
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "mode": "verify_failed",
+                        "ok": False,
+                        "error": str(exc),
+                        "verify": exc.result,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(_format_verify_text(exc.result), file=sys.stderr)
+            print("Installation aborted: no files were modified.", file=sys.stderr)
+        return 1
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        print(f"Error: {mask_secrets(str(exc))}", file=sys.stderr)
+        return 1
+
     if args.as_json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:

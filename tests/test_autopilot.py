@@ -7298,6 +7298,859 @@ class TestAutopilotStandaloneAndSkill(BaseHookTestCase):
         self.assertEqual(r2_logs_obj["audit_log_path"], str(r2_audit.resolve()))
         self.assertEqual(r2_logs_obj["entries"][0]["target"], "r2-baked")
 
+    def test_97_zero_config_bootstrap_presets_custom_rules_and_verify_pass(self) -> None:
+        install_py = str(REPO_ROOT / "install.py")
+        fresh_home = self.root / "fresh-home"
+        paths = installer.default_paths_for_home(fresh_home)
+        paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["settings_path"].write_text(
+            json.dumps(
+                {
+                    "permissions": {
+                        "allow": [],
+                        "ask": ["command(ssh *)", "command(sudo *)"],
+                        "deny": ["command(rm -rf /)"],
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+
+        topo_file = self.root / "fresh-topo.json"
+        topo_file.write_text(
+            json.dumps(
+                {
+                    "dev_hosts": ["dev-box.example.com"],
+                    "workspace_roots": ["~/code"],
+                    "trusted_internal_domains": ["corp.example"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rules_file = self.root / "fresh-rules.json"
+        rules_file.write_text(
+            json.dumps(
+                {
+                    "allow": ["  StagingCheck: allow staging health checks  ", "StagingCheck: allow staging health checks", ""],
+                    "soft_deny": ["DbMigrate: ask before schema migration"],
+                    "hard_deny": ["BillingChange: never modify billing"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Ensure config.json does NOT exist beforehand
+        self.assertFalse(paths["classifier_config_path"].exists())
+
+        with (
+            MockLLMServer(lambda req: make_openai_v3("allow", "verified primary")) as primary_srv,
+            MockLLMServer(lambda req: make_openai_v3("allow", "verified fallback")) as fb_srv,
+        ):
+            fb_file = self.root / "fresh-fb.json"
+            fb_file.write_text(
+                json.dumps(
+                    {
+                        "name": "openrouter-fallback",
+                        "base_url": fb_srv.base_url,
+                        "model": "deepseek/deepseek-chat-v3-0324",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("AGY_AUTOPILOT_", "AGY_CLASSIFIER_"))
+            }
+            ds_key_val = _mock_key("fresh-ds-secret")
+            fb_key_val = _mock_key("fresh-fb-secret")
+            clean_env["TEST_DS_KEY"] = ds_key_val
+            clean_env["TEST_FB_KEY"] = fb_key_val
+
+            # 1. --dry-run --verify makes ZERO network calls and writes ZERO files
+            p_dry = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    install_py,
+                    "--home",
+                    str(fresh_home),
+                    "--preset",
+                    "deepseek",
+                    "--base-url",
+                    primary_srv.base_url,
+                    "--api-key-env",
+                    "TEST_DS_KEY",
+                    "--topology-file",
+                    str(topo_file),
+                    "--custom-rules-file",
+                    str(rules_file),
+                    "--fallback-file",
+                    str(fb_file),
+                    "--fallback-api-key-env",
+                    "TEST_FB_KEY",
+                    "--verify",
+                    "--dry-run",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p_dry.returncode, 0, f"{p_dry.stdout}\n{p_dry.stderr}")
+            dry_obj = json.loads(p_dry.stdout)
+            self.assertEqual(dry_obj["mode"], "dry_run")
+            self.assertTrue(dry_obj["verify"]["skipped"])
+            self.assertEqual(primary_srv.count(), 0)
+            self.assertEqual(fb_srv.count(), 0)
+            self.assertFalse(paths["classifier_config_path"].exists())
+            self.assertNotIn(ds_key_val, p_dry.stdout + p_dry.stderr)
+            self.assertNotIn(fb_key_val, p_dry.stdout + p_dry.stderr)
+
+            # 2. Full one-shot bootstrap + merge + --verify succeeds and creates 0600 config.json
+            p_apply = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    install_py,
+                    "--home",
+                    str(fresh_home),
+                    "--preset",
+                    "deepseek",
+                    "--base-url",
+                    primary_srv.base_url,
+                    "--api-key-env",
+                    "TEST_DS_KEY",
+                    "--topology-file",
+                    str(topo_file),
+                    "--custom-rules-file",
+                    str(rules_file),
+                    "--fallback-file",
+                    str(fb_file),
+                    "--fallback-api-key-env",
+                    "TEST_FB_KEY",
+                    "--verify",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(p_apply.returncode, 0, f"{p_apply.stdout}\n{p_apply.stderr}")
+            self.assertNotIn(ds_key_val, p_apply.stdout + p_apply.stderr)
+            self.assertNotIn(fb_key_val, p_apply.stdout + p_apply.stderr)
+            apply_obj = json.loads(p_apply.stdout)
+            self.assertEqual(apply_obj["mode"], "apply")
+            self.assertTrue(apply_obj["verify"]["ok"])
+            self.assertEqual(len(apply_obj["verify"]["providers"]), 2)
+            for prov_res in apply_obj["verify"]["providers"]:
+                self.assertTrue(prov_res["ok"])
+                self.assertEqual(prov_res["verdict"], "allow")
+                self.assertIsInstance(prov_res["latency_ms"], int)
+                self.assertIsNone(prov_res["error"])
+            self.assertEqual(primary_srv.count(), 1)
+            self.assertEqual(fb_srv.count(), 1)
+            self.assertEqual(primary_srv.requests[0].get("thinking"), {"type": "disabled"})
+
+            # Verify 0600 config.json contents
+            self.assertTrue(paths["classifier_config_path"].is_file())
+            self.assertEqual(
+                stat.S_IMODE(paths["classifier_config_path"].stat().st_mode), 0o600
+            )
+            written_cfg = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+            self.assertEqual(written_cfg["model"], "deepseek-chat")
+            self.assertEqual(written_cfg["base_url"], primary_srv.base_url)
+            self.assertEqual(written_cfg["api_key"], ds_key_val)
+            self.assertEqual(written_cfg["extra_body"], {"thinking": {"type": "disabled"}})
+            self.assertEqual(written_cfg["topology"]["dev_hosts"], ["dev-box.example.com"])
+            self.assertEqual(written_cfg["topology"]["workspace_roots"], ["~/code"])
+            self.assertEqual(
+                written_cfg["custom_rules"],
+                {
+                    "allow": ["StagingCheck: allow staging health checks"],
+                    "soft_deny": ["DbMigrate: ask before schema migration"],
+                    "hard_deny": ["BillingChange: never modify billing"],
+                },
+            )
+            self.assertEqual(written_cfg["fallback_providers"][0]["api_key"], fb_key_val)
+
+            # Verify hooks.json & settings.json updated
+            hooks_written = json.loads(paths["hooks_json_path"].read_text(encoding="utf-8"))
+            self.assertIn("agy-autopilot", hooks_written)
+            settings_written = json.loads(paths["settings_path"].read_text(encoding="utf-8"))
+            self.assertEqual(settings_written["permissions"]["ask"], [])
+
+            # 3. Standalone --verify checks configured providers cleanly
+            p_ver = subprocess.run(
+                [sys.executable, "-B", install_py, "--verify", "--home", str(fresh_home), "--json"],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p_ver.returncode, 0, f"{p_ver.stdout}\n{p_ver.stderr}")
+            ver_obj = json.loads(p_ver.stdout)
+            self.assertTrue(ver_obj["ok"])
+            self.assertEqual(len(ver_obj["providers"]), 2)
+            self.assertEqual(primary_srv.count(), 2)
+            self.assertEqual(fb_srv.count(), 2)
+
+            # 4. --preset deepseek without --api-key-env MUST NOT implicitly steal DEEPSEEK_API_KEY
+            no_steal_home = self.root / "no-steal-home"
+            ns_paths = installer.default_paths_for_home(no_steal_home)
+            ns_paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+            ns_paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+            ns_paths["settings_path"].write_text(
+                json.dumps({"permissions": {"allow": [], "ask": [], "deny": []}}) + "\n",
+                encoding="utf-8",
+            )
+            ns_paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+            env_with_ds = dict(clean_env)
+            env_with_ds["DEEPSEEK_API_KEY"] = _mock_key("must-not-steal")
+            p_ns = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    install_py,
+                    "--home",
+                    str(no_steal_home),
+                    "--preset",
+                    "deepseek",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                env=env_with_ds,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p_ns.returncode, 0, p_ns.stderr)
+            ns_cfg = json.loads(ns_paths["classifier_config_path"].read_text(encoding="utf-8"))
+            self.assertEqual(ns_cfg["api_key"], "")
+
+            # 5. --preset local with overridden --base-url and --model works keyless with --verify
+            local_home = self.root / "local-home"
+            loc_paths = installer.default_paths_for_home(local_home)
+            loc_paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+            loc_paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+            loc_paths["settings_path"].write_text(
+                json.dumps({"permissions": {"allow": [], "ask": [], "deny": []}}) + "\n",
+                encoding="utf-8",
+            )
+            loc_paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+            p_loc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    install_py,
+                    "--home",
+                    str(local_home),
+                    "--preset",
+                    "local",
+                    "--base-url",
+                    primary_srv.base_url,
+                    "--model",
+                    "qwen3:8b",
+                    "--verify",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p_loc.returncode, 0, f"{p_loc.stdout}\n{p_loc.stderr}")
+            loc_cfg = json.loads(loc_paths["classifier_config_path"].read_text(encoding="utf-8"))
+            self.assertEqual(loc_cfg["model"], "qwen3:8b")
+            self.assertEqual(loc_cfg["api_key"], "")
+            self.assertEqual(loc_cfg["extra_body"], {})
+
+    def test_98_verify_failure_aborts_without_modifying_files(self) -> None:
+        install_py = str(REPO_ROOT / "install.py")
+        fail_home = self.root / "verify-fail-home"
+        paths = installer.default_paths_for_home(fail_home)
+        paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        orig_settings = (
+            json.dumps({"permissions": {"allow": [], "ask": ["command(sudo *)"], "deny": []}}, indent=2)
+            + "\n"
+        )
+        orig_hooks = json.dumps({"existing-hook": {"enabled": True}}, indent=2) + "\n"
+        paths["settings_path"].write_text(orig_settings, encoding="utf-8")
+        paths["hooks_json_path"].write_text(orig_hooks, encoding="utf-8")
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AGY_AUTOPILOT_", "AGY_CLASSIFIER_"))
+        }
+        secret_val = _mock_key("verify-fail-secret")
+        clean_env["TEST_FAIL_KEY"] = secret_val
+
+        error_cases: list[tuple[str, Any]] = [
+            ("http_401", lambda req: (401, {"error": "unauthorized"}, 0.0)),
+            ("http_500", lambda req: (500, {"error": "internal server error"}, 0.0)),
+            (
+                "invalid_json",
+                lambda req: (
+                    200,
+                    {"choices": [{"finish_reason": "stop", "message": {"content": "not-valid-json"}}]},
+                    0.0,
+                ),
+            ),
+            (
+                "invalid_verdict",
+                lambda req: (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": json.dumps({"verdict": "maybe", "reason": "bad"})},
+                            }
+                        ]
+                    },
+                    0.0,
+                ),
+            ),
+        ]
+
+        for label, handler in error_cases:
+            with MockLLMServer(handler) as bad_srv:
+                p_fail = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        install_py,
+                        "--home",
+                        str(fail_home),
+                        "--preset",
+                        "deepseek",
+                        "--base-url",
+                        bad_srv.base_url,
+                        "--api-key-env",
+                        "TEST_FAIL_KEY",
+                        "--verify",
+                        "--json",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    env=clean_env,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(p_fail.returncode, 0, f"Expected verify failure for {label}")
+                self.assertNotIn(secret_val, p_fail.stdout + p_fail.stderr)
+                fail_obj = json.loads(p_fail.stdout)
+                self.assertFalse(fail_obj["ok"])
+                self.assertFalse(fail_obj["verify"]["ok"])
+                self.assertFalse(fail_obj["verify"]["providers"][0]["ok"])
+                self.assertTrue(bool(fail_obj["verify"]["providers"][0]["error"]))
+
+                # Verify ZERO files were modified or created
+                self.assertEqual(paths["settings_path"].read_text(encoding="utf-8"), orig_settings)
+                self.assertEqual(paths["hooks_json_path"].read_text(encoding="utf-8"), orig_hooks)
+                self.assertFalse(paths["hook_bin_path"].exists())
+                self.assertFalse(paths["classifier_config_path"].exists())
+                self.assertFalse(paths["backup_root"].exists())
+
+    def test_99_security_guards_prompt_key_non_tty_plaintext_rejection_key_file_and_detected_env_keys(self) -> None:
+        install_py = str(REPO_ROOT / "install.py")
+        sec_home = self.root / "sec-home"
+        paths = installer.default_paths_for_home(sec_home)
+        paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["settings_path"].write_text(
+            json.dumps({"permissions": {"allow": [], "ask": [], "deny": []}}) + "\n",
+            encoding="utf-8",
+        )
+        paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AGY_AUTOPILOT_", "AGY_CLASSIFIER_"))
+            and k not in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+        }
+
+        # 1. --prompt-key in non-TTY immediately refuses
+        p_nontty = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(sec_home),
+                "--preset",
+                "deepseek",
+                "--prompt-key",
+            ],
+            input="mock-piped-secret\n",
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertNotEqual(p_nontty.returncode, 0)
+        self.assertIn("TTY", p_nontty.stderr)
+        self.assertNotIn("mock-piped-secret", p_nontty.stdout + p_nontty.stderr)
+        self.assertFalse(paths["classifier_config_path"].exists())
+
+        # 2. Plaintext --api-key / --api-key=... / --fallback-api-key immediately rejected without echoing value
+        for bad_args in (
+            ["--preset", "deepseek", "--api-key", "mock-leak-alpha-123"],
+            ["--preset", "deepseek", "--api-key=mock-leak-beta-456"],
+            ["--preset", "deepseek", "--fallback-api-key", "mock-leak-gamma-789"],
+        ):
+            p_bad = subprocess.run(
+                [sys.executable, "-B", install_py, "--home", str(sec_home), *bad_args],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn("disabled", p_bad.stderr.lower())
+            self.assertNotIn("mock-leak-", p_bad.stdout + p_bad.stderr)
+
+        # 3. --api-key-file: enforces 0600 and O_NOFOLLOW (rejects symlink and 0644)
+        key_file = self.root / "secret.key"
+        key_val = _mock_key("file-key-val")
+        key_file.write_text(f"  {key_val}\n", encoding="utf-8")
+        os.chmod(key_file, 0o644)
+        p_open_perm = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(sec_home),
+                "--preset",
+                "openai",
+                "--api-key-file",
+                str(key_file),
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertNotEqual(p_open_perm.returncode, 0)
+        self.assertIn("permissions too open", p_open_perm.stderr)
+
+        os.chmod(key_file, 0o600)
+        key_link = self.root / "secret-link.key"
+        key_link.symlink_to(key_file)
+        p_sym = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(sec_home),
+                "--preset",
+                "openai",
+                "--api-key-file",
+                str(key_link),
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertNotEqual(p_sym.returncode, 0)
+        self.assertIn("symlink", p_sym.stderr.lower())
+
+        p_kf_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(sec_home),
+                "--preset",
+                "openai",
+                "--api-key-file",
+                str(key_file),
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_kf_ok.returncode, 0, p_kf_ok.stderr)
+        self.assertNotIn(key_val, p_kf_ok.stdout + p_kf_ok.stderr)
+        sec_cfg = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(sec_cfg["api_key"], key_val)
+        self.assertEqual(sec_cfg["model"], "gpt-4.1-mini")
+
+        # 4. --prompt-key in simulated TTY uses getpass cleanly for both primary & fallback
+        tty_home = self.root / "tty-home"
+        tty_paths = installer.default_paths_for_home(tty_home)
+        tty_paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        tty_paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        tty_paths["settings_path"].write_text(
+            json.dumps({"permissions": {"allow": [], "ask": [], "deny": []}}) + "\n",
+            encoding="utf-8",
+        )
+        tty_paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+        tty_fb = self.root / "tty-fb.json"
+        tty_fb.write_text(
+            json.dumps({"name": "fb", "base_url": "https://openrouter.ai/api/v1", "model": "deepseek/deepseek-chat-v3-0324"}),
+            encoding="utf-8",
+        )
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = True
+        with (
+            mock.patch.object(sys, "stdin", fake_stdin),
+            mock.patch.object(
+                installer.getpass,
+                "getpass",
+                side_effect=[_mock_key("tty-primary"), _mock_key("tty-fallback")],
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out_buf,
+        ):
+            rc = installer.main(
+                [
+                    "--home",
+                    str(tty_home),
+                    "--preset",
+                    "deepseek",
+                    "--fallback-file",
+                    str(tty_fb),
+                    "--prompt-key",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            out_s = out_buf.getvalue()
+            self.assertNotIn(_mock_key("tty-primary"), out_s)
+            self.assertNotIn(_mock_key("tty-fallback"), out_s)
+        tty_cfg = json.loads(tty_paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(tty_cfg["api_key"], _mock_key("tty-primary"))
+        self.assertEqual(tty_cfg["fallback_providers"][0]["api_key"], _mock_key("tty-fallback"))
+
+        # 5. --status --json reports detected_env_keys (variable names ONLY, never values)
+        env_detect = dict(clean_env)
+        ds_env_secret = _mock_key("env-detect-ds")
+        oa_env_secret = _mock_key("env-detect-oa")
+        env_detect["DEEPSEEK_API_KEY"] = ds_env_secret
+        env_detect["OPENROUTER_API_KEY"] = "   "
+        env_detect["OPENAI_API_KEY"] = oa_env_secret
+        p_st = subprocess.run(
+            [sys.executable, "-B", install_py, "--status", "--home", str(sec_home), "--json"],
+            text=True,
+            capture_output=True,
+            env=env_detect,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_st.returncode, 0, f"{p_st.stdout}\n{p_st.stderr}")
+        self.assertNotIn(ds_env_secret, p_st.stdout + p_st.stderr)
+        self.assertNotIn(oa_env_secret, p_st.stdout + p_st.stderr)
+        st_obj = json.loads(p_st.stdout)
+        self.assertEqual(st_obj["detected_env_keys"], ["DEEPSEEK_API_KEY", "OPENAI_API_KEY"])
+
+        # 6. custom_rules validation rejects unknown keys and non-string-list values
+        with self.assertRaises(ValueError):
+            installer.merge_custom_rules_into_classifier_config({}, {"unknown_section": ["x"]})
+        with self.assertRaises(ValueError):
+            installer.merge_custom_rules_into_classifier_config({}, {"allow": "not-a-list"})  # type: ignore[dict-item]
+
+    def test_100_codex_review_onboarding_p0_p1_fixes(self) -> None:
+        install_py = str(REPO_ROOT / "install.py")
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AGY_AUTOPILOT_", "AGY_CLASSIFIER_"))
+            and k not in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+        }
+
+        # --- P0: Switching provider/base_url MUST NEVER carry over old api_key ---
+        sw_home = self.root / "switch-home"
+        sw_paths = installer.default_paths_for_home(sw_home)
+        sw_paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        sw_paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        sw_paths["classifier_config_path"].parent.mkdir(parents=True, exist_ok=True)
+        sw_paths["settings_path"].write_text(
+            json.dumps({"permissions": {"allow": [], "ask": [], "deny": []}}) + "\n",
+            encoding="utf-8",
+        )
+        sw_paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+        old_ds_key = _mock_key("old-deepseek-only")
+        sw_paths["classifier_config_path"].write_text(
+            json.dumps(
+                {
+                    "enabled": False,
+                    "name": "deepseek",
+                    "base_url": "https://api.deepseek.com/",
+                    "api_key": old_ds_key,
+                    "model": "deepseek-chat",
+                    "providers": [
+                        {
+                            "enabled": False,
+                            "name": "deepseek",
+                            "base_url": "https://api.deepseek.com/",
+                            "api_key": old_ds_key,
+                            "model": "deepseek-chat",
+                        }
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(sw_paths["classifier_config_path"], 0o600)
+
+        # P0-a: Switching to a different base_url (even with --verify) without a new key MUST fail BEFORE any HTTP call!
+        with MockLLMServer(lambda req: make_openai_v3("allow", "should never be called")) as new_srv:
+            p_sw_fail = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    install_py,
+                    "--home",
+                    str(sw_home),
+                    "--preset",
+                    "openai",
+                    "--base-url",
+                    new_srv.base_url,
+                    "--verify",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(p_sw_fail.returncode, 0)
+            self.assertIn("Changing provider base_url requires supplying a new API key", p_sw_fail.stderr)
+            self.assertEqual(new_srv.count(), 0, "Old API key must never be sent to new provider endpoint!")
+
+            # --dry-run preview clears has_api_key when switching endpoints without a new key
+            p_sw_dry = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    install_py,
+                    "--home",
+                    str(sw_home),
+                    "--preset",
+                    "openai",
+                    "--base-url",
+                    new_srv.base_url,
+                    "--dry-run",
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                env=clean_env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(p_sw_dry.returncode, 0, p_sw_dry.stderr)
+            self.assertFalse(json.loads(p_sw_dry.stdout)["primary_summary"]["has_api_key"])
+
+        # P0-b: --prompt-key in TTY refuses empty Enter when base_url changed
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = True
+        with (
+            mock.patch.object(sys, "stdin", fake_stdin),
+            mock.patch.object(installer.getpass, "getpass", return_value=""),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf,
+        ):
+            rc_changed = installer.main(
+                ["--home", str(sw_home), "--preset", "openai", "--prompt-key"]
+            )
+            self.assertEqual(rc_changed, 1)
+            self.assertIn("Changing provider base_url requires supplying a new API key", err_buf.getvalue())
+
+        # P0-c + P1-3: Re-configuring same base_url (normalized trailing slash) with empty Enter keeps key AND re-enables enabled=True on top-level & providers[0]
+        with (
+            mock.patch.object(sys, "stdin", fake_stdin),
+            mock.patch.object(installer.getpass, "getpass", return_value=""),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            rc_same = installer.main(
+                ["--home", str(sw_home), "--preset", "deepseek", "--prompt-key", "--json"]
+            )
+            self.assertEqual(rc_same, 0)
+        cfg_re = json.loads(sw_paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertTrue(cfg_re["enabled"])
+        self.assertTrue(cfg_re["providers"][0]["enabled"])
+        self.assertEqual(cfg_re["api_key"], old_ds_key)
+        self.assertEqual(cfg_re["providers"][0]["api_key"], old_ds_key)
+
+        # P0-d: Switching to --preset local without explicit key clears api_key to "" on BOTH top-level & providers[0]
+        p_sw_loc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(sw_home),
+                "--preset",
+                "local",
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_sw_loc.returncode, 0, p_sw_loc.stderr)
+        cfg_loc = json.loads(sw_paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(cfg_loc["api_key"], "")
+        self.assertEqual(cfg_loc["providers"][0]["api_key"], "")
+        self.assertTrue(cfg_loc["enabled"])
+        self.assertTrue(cfg_loc["providers"][0]["enabled"])
+
+        # --- P1-1: Workspace-local .agents/skills/ install.py passes L2A + readonly fast path; write_file is NOT fast-pathed ---
+        ws_skill_scripts = Path(self.ws_dir) / ".agents" / "skills" / "agy-autopilot" / "scripts"
+        ws_skill_scripts.mkdir(parents=True, exist_ok=True)
+        ws_install = ws_skill_scripts / "install.py"
+        shutil.copy2(REPO_ROOT / "install.py", ws_install)
+
+        with MockLLMServer(lambda req: make_openai_v3("soft_deny", "skill write needs review")) as srv:
+            self.write_cfg(base_url=srv.base_url)
+            res_ws_st = hook.evaluate_hook_payload(
+                self.make_pre_payload(
+                    f"python3 {ws_install} --status --json",
+                    last_user_input="check local skill status",
+                )
+            )
+            self.assertEqual(res_ws_st.get("decision"), "allow", f"Got: {res_ws_st}")
+            self.assertIn("read-only controlled CLI fast path", res_ws_st.get("reason", ""))
+            self.assertEqual(srv.count(), 0)
+
+            # Writing into workspace .agents/skills/ must NOT be fast-pathed
+            wf_payload = {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-ws-skill-w",
+                "rootConversationId": "conv-ws-skill-w",
+                "cwd": self.ws_dir,
+                "workspacePaths": [self.ws_dir],
+                "lastUserInput": "tweak file",
+                "toolCall": {
+                    "id": "call-ws-skill-w",
+                    "name": "write_file",
+                    "args": {"Path": str(ws_install), "Content": "# modified\n"},
+                },
+            }
+            res_wf = hook.evaluate_hook_payload(wf_payload)
+            self.assertEqual(res_wf.get("decision"), "deny")
+            self.assertEqual(srv.count(), 1)
+
+        self.assertIn(
+            "npx skills add -g ihainan/agy-autopilot --skill agy-autopilot",
+            (REPO_ROOT / "README.md").read_text(encoding="utf-8"),
+        )
+
+        # --- P1-2: Brand-new HOME without settings.json succeeds in --dry-run, apply (0600), and --rollback removes it ---
+        brand_new_home = self.root / "no-settings-home"
+        bn_paths = installer.default_paths_for_home(brand_new_home)
+        self.assertFalse(bn_paths["settings_path"].exists())
+        self.assertFalse(bn_paths["settings_path"].parent.exists())
+
+        p_bn_dry = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(brand_new_home),
+                "--preset",
+                "local",
+                "--dry-run",
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_bn_dry.returncode, 0, p_bn_dry.stderr)
+        self.assertFalse(bn_paths["settings_path"].exists())
+
+        p_bn_apply = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(brand_new_home),
+                "--preset",
+                "local",
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_bn_apply.returncode, 0, f"{p_bn_apply.stdout}\n{p_bn_apply.stderr}")
+        bn_apply_obj = json.loads(p_bn_apply.stdout)
+        self.assertTrue(bn_paths["settings_path"].is_file())
+        self.assertEqual(stat.S_IMODE(bn_paths["settings_path"].stat().st_mode), 0o600)
+        bn_manifest = json.loads(
+            (Path(bn_apply_obj["backup_dir"]) / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(bn_manifest["targets"]["settings_json"]["existed"])
+
+        p_bn_rb = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(brand_new_home),
+                "--rollback",
+                bn_apply_obj["backup_dir"],
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_bn_rb.returncode, 0, p_bn_rb.stderr)
+        self.assertFalse(bn_paths["settings_path"].exists())
+
+        # --- P1-4: getpass GetPassWarning aborts instead of falling back to plaintext echo ---
+        def _warn_getpass(prompt: str = "") -> str:
+            import warnings as _w
+
+            _w.warn("Can not control echo on the terminal.", installer.getpass.GetPassWarning)
+            return "should-never-be-accepted"
+
+        with mock.patch.object(installer.getpass, "getpass", side_effect=_warn_getpass):
+            with self.assertRaises(RuntimeError) as gp_ctx:
+                installer._prompt_secret_tty("Enter key: ")
+            self.assertIn("refusing to fall back to plaintext", str(gp_ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

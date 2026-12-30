@@ -13,44 +13,61 @@ Claude-Code-style conversation-intent permission hook for Antigravity CLI (`agy`
 - **Zero-dependency single-file runtime (`hook.py`)**: runs directly under `PreToolUse` (15 s) and `PostToolUse` (3 s) across `run_command`, `write_file`, `edit_file`, and `call_mcp_tool`.
 - **Sub-5 ms local gates**: Layer 2A blocks catastrophic commands, credential/hook tampering, and hidden script redlines (`O_NOFOLLOW`); Layer 2B fast-paths verified safe local pipelines, dev hosts, and workspace edits with zero LLM calls.
 - **3-state intent classification & self-correction**: evaluates high-impact actions against `#T0_CURRENT` and the preceding assistant proposal anchor, returning `allow`, `soft_deny` (2 self-correction turns before escalating to `force_ask`), or unconditional `hard_deny`.
-- **Fail-safe operations**: automatic outbound secret redaction, primary/fallback LLM failover with per-provider circuit breakers, 12-hour non-composable human session grants, `0600` rotating JSONL audit logs, and per-file atomic writes with automatic rollback on write error via `install.py`.
+- **Fail-safe operations**: automatic outbound secret redaction, primary/fallback LLM failover with per-provider circuit breakers, 12-hour non-composable human session grants, `0600` rotating JSONL audit logs, live `--verify` provider probing, and per-file atomic writes with automatic rollback on write error via `install.py`.
 
 ## Getting Started
 
 ### Option 1: Install as an Agent Skill (Recommended)
 
-Install the self-contained skill into `~/.agents/skills/agy-autopilot/`:
+1. Install the self-contained skill globally into `~/.agents/skills/agy-autopilot/`:
 
 ```bash
-npx skills add ihainan/agy-autopilot --skill agy-autopilot
+npx skills add -g ihainan/agy-autopilot --skill agy-autopilot
 ```
 
-Once installed, ask Claude Code, Codex, or Antigravity to configure, inspect, or diagnose `agy-autopilot`, or run the bundled installer directly:
+2. Open `agy` and paste a single prompt — no pre-written `config.json` needed:
 
-```bash
-python3 ~/.agents/skills/agy-autopilot/scripts/install.py --dry-run
-python3 ~/.agents/skills/agy-autopilot/scripts/install.py
-python3 ~/.agents/skills/agy-autopilot/scripts/install.py --status
+```text
+Use the agy-autopilot skill to interactively configure and enable intent-aware Auto Mode
 ```
 
-### Option 2: Clone and Run `install.py`
+The agent will inspect your environment (`--status`), guide you through selecting a classifier provider preset (`deepseek`, `openrouter`, `openai`, `local`, or any OpenAI-compatible endpoint) plus optional workstation topology or custom rules, inject credentials safely via environment variable (`--api-key-env`) or hidden interactive TTY prompt (`--prompt-key`, never in chat or shell history), run a live `--verify` connectivity and 3-state JSON verdict check before touching `hooks.json` or `settings.json`, write `0600` `~/.config/agy-autopilot/config.json`, and activate the hooks.
+
+### Option 2: Command-Line Setup (`install.py`)
+
+Clone the repo (or run `~/.agents/skills/agy-autopilot/scripts/install.py` directly):
 
 ```bash
 git clone https://github.com/ihainan/agy-autopilot.git
 cd agy-autopilot
 
-# Preview changes, then apply with per-file atomic writes & automatic rollback on write error
-python3 install.py --dry-run
-python3 install.py
+# First-time setup using a built-in preset + env var key + live connectivity verification
+# Built-in presets: deepseek, openrouter, openai, local
+python3 install.py --preset deepseek --api-key-env DEEPSEEK_API_KEY --verify --dry-run
+python3 install.py --preset deepseek --api-key-env DEEPSEEK_API_KEY --verify
 
-# Health check, secret-masked audit logs, rollback preview/restore, or surgical uninstall
+# Or prompt securely for the API key in an interactive terminal (hidden input, refuses non-TTY)
+python3 install.py --preset openrouter --prompt-key --verify
+
+# Or point at a local OpenAI-compatible server (Ollama, vLLM, etc.) with zero API key
+python3 install.py --preset local --base-url http://127.0.0.1:11434/v1 --model qwen3:8b --verify
+
+# Combine with optional topology, custom_rules, or fallback provider in a single command
+python3 install.py --preset deepseek --api-key-env DEEPSEEK_API_KEY \
+  --topology-file topology.json --custom-rules-file custom_rules.json \
+  --fallback-file fallback.json --fallback-api-key-env OPENROUTER_API_KEY --verify
+
+# Health check, standalone provider probe, secret-masked audit logs, rollback, or surgical uninstall
 python3 install.py --status
+python3 install.py --verify
 python3 install.py --logs --limit 20
 python3 install.py --rollback ~/.config/agy-autopilot/backups/<timestamp>-agy-autopilot --dry-run
 python3 install.py --rollback ~/.config/agy-autopilot/backups/<timestamp>-agy-autopilot
 python3 install.py --uninstall --dry-run
 python3 install.py --uninstall
 ```
+
+> **Zero-leakage key handling**: `install.py` intentionally rejects `--api-key` plaintext CLI flags so credentials must be supplied via `--api-key-env ENV_NAME`, `--api-key-file FILE` (`0600` regular file, opened with `O_NOFOLLOW`), or `--prompt-key` (interactive TTY hidden `getpass` input only) rather than command-line arguments.
 
 If you are upgrading from an older `agent-kit` installation (`~/.config/agent-kit/local/agy-classifier.json` and `agy-3layer-classifier` in `hooks.json`), `install.py` automatically imports your legacy config into `~/.config/agy-autopilot/config.json` (`0600`) **only when `config.json` does not yet exist**, removes the legacy hook entry and script to prevent double LLM calls, and records everything in `manifest.json` for one-command rollback.
 
@@ -78,7 +95,7 @@ Restart Antigravity CLI (or run `agy --resume`) after updating `hooks.json` or `
 
 ## Configuration
 
-Create `~/.config/agy-autopilot/config.json` with `chmod 600` (any OpenAI-compatible `/chat/completions` endpoint works):
+`install.py --preset ...` generates `~/.config/agy-autopilot/config.json` (`chmod 600`) automatically, or you can edit it directly (any OpenAI-compatible `/chat/completions` endpoint works):
 
 ```json
 {
@@ -94,7 +111,7 @@ Create `~/.config/agy-autopilot/config.json` with `chmod 600` (any OpenAI-compat
       "name": "openrouter-fallback",
       "base_url": "https://openrouter.ai/api/v1",
       "api_key": "YOUR_FALLBACK_KEY",
-      "model": "deepseek/deepseek-chat",
+      "model": "deepseek/deepseek-chat-v3-0324",
       "timeout_seconds": 4.5,
       "extra_body": { "reasoning": { "enabled": false } }
     }
@@ -127,5 +144,5 @@ Create `~/.config/agy-autopilot/config.json` with `chmod 600` (any OpenAI-compat
 
 ## Documentation
 
-- [Architecture & Security Model](docs/architecture.md) — detailed walkthrough of `permissions.ask` clearing, Layer 2A/2B local gates, `O_NOFOLLOW` script scanning, 4-section KV-cache prompt design, soft-deny escalation, and transactional rollback.
-- [Agent Skill Guide](skills/agy-autopilot/SKILL.md) — instructions for AI assistants operating `agy-autopilot` diagnostics, topology customization, and Layer 2A self-protection boundaries.
+- [Architecture & Security Model](docs/architecture.md) — detailed walkthrough of `permissions.ask` clearing, Layer 2A/2B local gates, `O_NOFOLLOW` script scanning, 4-section KV-cache prompt design, soft-deny escalation, zero-leakage onboarding, and transactional rollback.
+- [Agent Skill Guide](skills/agy-autopilot/SKILL.md) — instructions for AI assistants operating interactive onboarding, `--verify` checks, diagnostics, topology/custom_rules customization, and Layer 2A self-protection boundaries.
