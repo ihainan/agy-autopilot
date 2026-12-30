@@ -8151,6 +8151,438 @@ class TestAutopilotStandaloneAndSkill(BaseHookTestCase):
                 installer._prompt_secret_tty("Enter key: ")
             self.assertIn("refusing to fall back to plaintext", str(gp_ctx.exception).lower())
 
+    def test_101_vercel_zdr_preset_and_env_key_detection(self) -> None:
+        install_py = str(REPO_ROOT / "install.py")
+        vercel_home = self.root / "vercel-home"
+        paths = installer.default_paths_for_home(vercel_home)
+        paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["settings_path"].write_text(
+            json.dumps({"permissions": {"allow": [], "ask": ["command(ssh *)"], "deny": []}}) + "\n",
+            encoding="utf-8",
+        )
+        paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+
+        # 1. _detect_env_keys detects AI_GATEWAY_API_KEY and VERCEL_API_KEY without exposing values
+        synthetic_vck = "vck_" + "AbCdE" + "1234567890abcdef12345678"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_GATEWAY_API_KEY": synthetic_vck,
+                "VERCEL_API_KEY": _mock_key("vercel-alt"),
+            },
+            clear=False,
+        ):
+            detected = installer._detect_env_keys()
+            self.assertIn("AI_GATEWAY_API_KEY", detected)
+            self.assertIn("VERCEL_API_KEY", detected)
+
+        # 2. --preset vercel generates ZDR extra_body, reasoning disabled, timeout_seconds=4.5
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AGY_AUTOPILOT_", "AGY_CLASSIFIER_"))
+        }
+        clean_env["AI_GATEWAY_API_KEY"] = synthetic_vck
+
+        p_apply = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(vercel_home),
+                "--preset",
+                "vercel",
+                "--api-key-env",
+                "AI_GATEWAY_API_KEY",
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_apply.returncode, 0, f"{p_apply.stdout}\n{p_apply.stderr}")
+        self.assertNotIn(synthetic_vck, p_apply.stdout + p_apply.stderr)
+
+        cfg = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(cfg["name"], "vercel")
+        self.assertEqual(cfg["base_url"], "https://ai-gateway.vercel.sh/v1")
+        self.assertEqual(cfg["model"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(cfg["timeout_seconds"], 4.5)
+        self.assertEqual(
+            cfg["extra_body"],
+            {
+                "providerOptions": {"gateway": {"zeroDataRetention": True}},
+                "reasoning": {"enabled": False},
+            },
+        )
+        self.assertEqual(cfg["api_key"], synthetic_vck)
+
+        # Existing non-vercel presets keep default timeout_seconds (3.2) unchanged
+        self.assertNotIn("timeout_seconds", installer.PROVIDER_PRESETS["deepseek"])
+        self.assertNotIn("timeout_seconds", installer.PROVIDER_PRESETS["openrouter"])
+        self.assertNotIn("timeout_seconds", installer.PROVIDER_PRESETS["openai"])
+        self.assertNotIn("timeout_seconds", installer.PROVIDER_PRESETS["local"])
+
+    def test_102_clear_fallbacks_flag_and_openrouter_fallback_disable(self) -> None:
+        install_py = str(REPO_ROOT / "install.py")
+        cf_home = self.root / "clear-fb-home"
+        paths = installer.default_paths_for_home(cf_home)
+        paths["settings_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["hooks_json_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["config_dir"].mkdir(parents=True, exist_ok=True)
+        paths["settings_path"].write_text(
+            json.dumps({"permissions": {"allow": [], "ask": [], "deny": []}}) + "\n",
+            encoding="utf-8",
+        )
+        paths["hooks_json_path"].write_text("{}\n", encoding="utf-8")
+
+        # Seed existing config with both fallback_providers AND multi-entry providers list
+        primary_key = _mock_key("cf-primary")
+        fb_key = _mock_key("cf-fallback")
+        paths["classifier_config_path"].write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "name": "deepseek",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": primary_key,
+                    "model": "deepseek-chat",
+                    "timeout_seconds": 3.2,
+                    "providers": [
+                        {
+                            "name": "deepseek",
+                            "base_url": "https://api.deepseek.com",
+                            "api_key": primary_key,
+                            "model": "deepseek-chat",
+                        },
+                        {
+                            "name": "openrouter-fallback",
+                            "base_url": "https://openrouter.ai/api/v1",
+                            "api_key": fb_key,
+                            "model": "deepseek/deepseek-chat-v3-0324",
+                        },
+                    ],
+                    "fallback_providers": [
+                        {
+                            "name": "openrouter-fallback",
+                            "base_url": "https://openrouter.ai/api/v1",
+                            "api_key": fb_key,
+                            "model": "deepseek/deepseek-chat-v3-0324",
+                        }
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(paths["classifier_config_path"], 0o600)
+
+        # Also place default openrouter-fallback.json in config_dir
+        default_fb_path = paths["openrouter_fallback_path"]
+        default_fb_path.write_text(
+            json.dumps(
+                {
+                    "name": "openrouter-fallback",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key": fb_key,
+                    "model": "deepseek/deepseek-chat-v3-0324",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(default_fb_path, 0o600)
+        disabled_fb_path = default_fb_path.with_name("openrouter-fallback.json.disabled")
+
+        # 1. Combining --clear-fallbacks with --fallback-file or --fallback-api-key-env raises ValueError
+        with self.assertRaises(ValueError):
+            installer.apply_install(
+                settings_path=paths["settings_path"],
+                hooks_json_path=paths["hooks_json_path"],
+                hook_bin_path=paths["hook_bin_path"],
+                backup_root=paths["backup_root"],
+                classifier_config_path=paths["classifier_config_path"],
+                openrouter_fallback_path=default_fb_path,
+                explicit_fallback=True,
+                clear_fallbacks=True,
+                home=cf_home,
+                config_dir=paths["config_dir"],
+            )
+
+        with self.assertRaises(ValueError):
+            installer.apply_install(
+                settings_path=paths["settings_path"],
+                hooks_json_path=paths["hooks_json_path"],
+                hook_bin_path=paths["hook_bin_path"],
+                backup_root=paths["backup_root"],
+                classifier_config_path=paths["classifier_config_path"],
+                openrouter_fallback_path=default_fb_path,
+                fallback_api_key=fb_key,
+                clear_fallbacks=True,
+                home=cf_home,
+                config_dir=paths["config_dir"],
+            )
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AGY_AUTOPILOT_", "AGY_CLASSIFIER_"))
+        }
+        p_conflict = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(cf_home),
+                "--clear-fallbacks",
+                "--fallback-file",
+                str(default_fb_path),
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertNotEqual(p_conflict.returncode, 0)
+        self.assertIn("--clear-fallbacks", p_conflict.stderr)
+
+        # 2. --clear-fallbacks --dry-run reports cleared=True and leaves openrouter-fallback.json untouched
+        dry_res = installer.apply_install(
+            settings_path=paths["settings_path"],
+            hooks_json_path=paths["hooks_json_path"],
+            hook_bin_path=paths["hook_bin_path"],
+            backup_root=paths["backup_root"],
+            classifier_config_path=paths["classifier_config_path"],
+            openrouter_fallback_path=default_fb_path,
+            clear_fallbacks=True,
+            home=cf_home,
+            config_dir=paths["config_dir"],
+            dry_run=True,
+        )
+        self.assertTrue(dry_res["fallback_summary"].get("cleared"))
+        self.assertFalse(dry_res["fallback_summary"].get("merged"))
+        self.assertTrue(default_fb_path.is_file(), "dry-run must NOT touch openrouter-fallback.json")
+        self.assertFalse(disabled_fb_path.exists())
+
+        # 3. Real apply with --preset vercel --clear-fallbacks clears fallbacks & sets ignore_default_fallback_file
+        #    while leaving openrouter-fallback.json untouched on disk
+        vercel_key = "vck_" + "ZyXwV" + "9876543210fedcba98765432"
+        clean_env["AI_GATEWAY_API_KEY"] = vercel_key
+        p_apply = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                install_py,
+                "--home",
+                str(cf_home),
+                "--preset",
+                "vercel",
+                "--api-key-env",
+                "AI_GATEWAY_API_KEY",
+                "--clear-fallbacks",
+                "--json",
+            ],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(p_apply.returncode, 0, f"{p_apply.stdout}\n{p_apply.stderr}")
+        apply_obj = json.loads(p_apply.stdout)
+        backup_before_clear = Path(apply_obj["backup_dir"])
+        self.assertTrue(apply_obj["fallback_summary"].get("cleared"))
+        self.assertFalse(apply_obj["fallback_summary"].get("merged"))
+        self.assertTrue(default_fb_path.is_file(), "openrouter-fallback.json on disk must stay untouched")
+        self.assertFalse(disabled_fb_path.exists(), "must not create .disabled file on disk")
+
+        cfg_after = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(cfg_after["fallback_providers"], [])
+        self.assertEqual(len(cfg_after["providers"]), 1)
+        self.assertEqual(cfg_after["providers"][0]["name"], "vercel")
+        self.assertEqual(cfg_after["providers"][0]["timeout_seconds"], 4.5)
+        self.assertTrue(cfg_after.get("ignore_default_fallback_file"))
+
+        # 4. Subsequent bare apply_install does NOT re-import openrouter-fallback.json even though it still exists on disk
+        bare_res = installer.apply_install(
+            settings_path=paths["settings_path"],
+            hooks_json_path=paths["hooks_json_path"],
+            hook_bin_path=paths["hook_bin_path"],
+            backup_root=paths["backup_root"],
+            classifier_config_path=paths["classifier_config_path"],
+            openrouter_fallback_path=default_fb_path,
+            home=cf_home,
+            config_dir=paths["config_dir"],
+        )
+        self.assertFalse(bare_res["fallback_summary"].get("merged"))
+        cfg_recheck = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(cfg_recheck["fallback_providers"], [])
+        self.assertEqual(len(cfg_recheck["providers"]), 1)
+        self.assertTrue(cfg_recheck.get("ignore_default_fallback_file"))
+
+        # 5. Explicit --fallback-file re-enables fallback merging and clears ignore_default_fallback_file
+        remerge_res = installer.apply_install(
+            settings_path=paths["settings_path"],
+            hooks_json_path=paths["hooks_json_path"],
+            hook_bin_path=paths["hook_bin_path"],
+            backup_root=paths["backup_root"],
+            classifier_config_path=paths["classifier_config_path"],
+            openrouter_fallback_path=default_fb_path,
+            explicit_fallback=True,
+            home=cf_home,
+            config_dir=paths["config_dir"],
+        )
+        self.assertTrue(remerge_res["fallback_summary"].get("merged"))
+        cfg_remerged = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(len(cfg_remerged["fallback_providers"]), 1)
+        self.assertNotIn("ignore_default_fallback_file", cfg_remerged)
+
+        # 6. --rollback to the backup taken right before --clear-fallbacks restores prior config.json losslessly
+        installer.rollback_install(
+            backup_dir=backup_before_clear,
+            settings_path=paths["settings_path"],
+            hooks_json_path=paths["hooks_json_path"],
+            hook_bin_path=paths["hook_bin_path"],
+            classifier_config_path=paths["classifier_config_path"],
+            legacy_hook_bin_path=paths["legacy_hook_bin_path"],
+            backup_root=paths["backup_root"],
+        )
+        cfg_rolled_back = json.loads(paths["classifier_config_path"].read_text(encoding="utf-8"))
+        self.assertEqual(cfg_rolled_back["name"], "deepseek")
+        self.assertEqual(len(cfg_rolled_back["fallback_providers"]), 1)
+        self.assertEqual(len(cfg_rolled_back["providers"]), 2)
+        self.assertNotIn("ignore_default_fallback_file", cfg_rolled_back)
+        self.assertTrue(default_fb_path.is_file())
+
+    def test_103_vercel_key_masking_and_privacy_check(self) -> None:
+        synthetic_vck = "vck_" + "12AbC" + "0123456789abcdef0123456789abcdef"
+        sample = f"export AI_GATEWAY_API_KEY={synthetic_vck} && echo done"
+        masked_hook = hook.mask_secrets_text(sample)
+        masked_inst = installer.mask_secrets(sample)
+        self.assertNotIn(synthetic_vck, masked_hook)
+        self.assertNotIn(synthetic_vck, masked_inst)
+        self.assertIn("vck_12AbC***", hook.mask_secrets_text(f"token is {synthetic_vck}"))
+        self.assertIn("vck_12AbC***", installer.mask_secrets(f"token is {synthetic_vck}"))
+
+        # privacy_check detects synthetic vck_ strings
+        dirty_vck_repo = self.root / "dirty-vck-repo"
+        dirty_vck_repo.mkdir(parents=True, exist_ok=True)
+        (dirty_vck_repo / "sample.txt").write_text(f"gateway={synthetic_vck}\n", encoding="utf-8")
+        res = installer.privacy_check(dirty_vck_repo, extra_deny_files=[])
+        self.assertFalse(res["ok"])
+        found_kinds = {f["kind"] for f in res["findings"]}
+        self.assertIn("api_key_vck", found_kinds)
+        for finding in res["findings"]:
+            self.assertNotIn(synthetic_vck, finding["match"])
+
+    def test_104_markdown_json_code_fence_unwrapping_in_layer3(self) -> None:
+        fenced_json = '```json\n{"verdict":"allow","rule":"ReadOnlyInspection","reason":"ok"}\n```'
+        bare_fenced = '  ```\n{"verdict":"soft_deny","rule":"ProductionDeploy","reason":"缺生产发布授权"}\n```  '
+        bad_double_fence = (
+            '```json\n{"verdict":"allow","rule":"ReadOnlyInspection","reason":"ok"}\n```\n'
+            '```json\n{"verdict":"allow","rule":"ReadOnlyInspection","reason":"ok"}\n```'
+        )
+        responses = [fenced_json, bare_fenced, bad_double_fence]
+        idx_holder = {"i": 0}
+
+        def _handler(_req: dict[str, Any]) -> tuple[int, dict[str, Any], float]:
+            content = responses[idx_holder["i"]]
+            idx_holder["i"] += 1
+            return (
+                200,
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": content},
+                        }
+                    ]
+                },
+                0.0,
+            )
+
+        with MockLLMServer(_handler) as srv:
+            prov_cfg = {
+                "name": "fence-test",
+                "base_url": srv.base_url,
+                "api_key": _mock_key("fence"),
+                "model": "test-model",
+                "timeout_seconds": 5.0,
+                "bypass_env_proxy": True,
+            }
+            conv_ctx = {
+                "recent_user_turns": ["#T0_CURRENT: check git status"],
+                "pre_user_proposal_anchor": [],
+                "subagent_task_brief": "",
+                "recent_tool_calls": [],
+            }
+            v1, r1, rule1 = hook._call_layer3_llm_sync(
+                provider_cfg=prov_cfg,
+                cmd="git status",
+                cwd=self.ws_dir,
+                workspace_paths=[self.ws_dir],
+                is_subagent=False,
+                conv_ctx=conv_ctx,
+                high_impact_scopes=set(),
+                human_approved_grants=[],
+                effective_timeout=5.0,
+                conn_holder={},
+            )
+            self.assertEqual(v1, "allow")
+            self.assertEqual(rule1, "ReadOnlyInspection")
+            self.assertEqual(r1, "ok")
+
+            v2, r2, rule2 = hook._call_layer3_llm_sync(
+                provider_cfg=prov_cfg,
+                cmd="deploy-prod.sh",
+                cwd=self.ws_dir,
+                workspace_paths=[self.ws_dir],
+                is_subagent=False,
+                conv_ctx=conv_ctx,
+                high_impact_scopes=set(),
+                human_approved_grants=[],
+                effective_timeout=5.0,
+                conn_holder={},
+            )
+            self.assertEqual(v2, "soft_deny")
+            self.assertEqual(rule2, "ProductionDeploy")
+            self.assertIn("缺生产发布授权", r2)
+
+            with self.assertRaises(json.JSONDecodeError):
+                hook._call_layer3_llm_sync(
+                    provider_cfg=prov_cfg,
+                    cmd="git status",
+                    cwd=self.ws_dir,
+                    workspace_paths=[self.ws_dir],
+                    is_subagent=False,
+                    conv_ctx=conv_ctx,
+                    high_impact_scopes=set(),
+                    human_approved_grants=[],
+                    effective_timeout=5.0,
+                    conn_holder={},
+                )
+
+        # Verify SHA-256 parity between root scripts and bundled skill scripts
+        self.assertEqual(
+            installer._sha256_bytes((REPO_ROOT / "hook.py").read_bytes()),
+            installer._sha256_bytes(
+                (REPO_ROOT / "skills" / "agy-autopilot" / "scripts" / "hook.py").read_bytes()
+            ),
+        )
+        self.assertEqual(
+            installer._sha256_bytes((REPO_ROOT / "install.py").read_bytes()),
+            installer._sha256_bytes(
+                (REPO_ROOT / "skills" / "agy-autopilot" / "scripts" / "install.py").read_bytes()
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

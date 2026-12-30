@@ -55,6 +55,18 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_key_env": "OPENAI_API_KEY",
         "requires_key": True,
     },
+    "vercel": {
+        "name": "vercel",
+        "base_url": "https://ai-gateway.vercel.sh/v1",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "extra_body": {
+            "providerOptions": {"gateway": {"zeroDataRetention": True}},
+            "reasoning": {"enabled": False},
+        },
+        "timeout_seconds": 4.5,
+        "default_key_env": "AI_GATEWAY_API_KEY",
+        "requires_key": True,
+    },
     "local": {
         "name": "local",
         "base_url": "http://127.0.0.1:8000/v1",
@@ -69,6 +81,8 @@ DETECTED_ENV_KEY_CANDIDATES: tuple[str, ...] = (
     "DEEPSEEK_API_KEY",
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "VERCEL_API_KEY",
 )
 
 CUSTOM_RULES_KEYS: tuple[str, ...] = ("allow", "soft_deny", "hard_deny")
@@ -154,6 +168,12 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?<![A-Za-z0-9])(tvly-[A-Za-z0-9_-]{5})[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"
+        ),
+        r"\1***",
+    ),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(vck_[A-Za-z0-9_-]{5})[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"
         ),
         r"\1***",
     ),
@@ -301,6 +321,7 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("api_key_sk", re.compile(r"(?<![A-Za-z0-9])sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}")),
     ("api_key_tvly", re.compile(r"(?<![A-Za-z0-9])tvly-[A-Za-z0-9_-]{13,}")),
+    ("api_key_vck", re.compile(r"(?<![A-Za-z0-9])vck_[A-Za-z0-9_-]{17,}")),
     (
         "github_token",
         re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{17,}|github_pat_[A-Za-z0-9_]{20,})"),
@@ -1339,6 +1360,8 @@ def _apply_primary_provider_options(
         touched_fields["base_url"] = pinfo["base_url"]
         touched_fields["model"] = pinfo["model"]
         touched_fields["extra_body"] = json.loads(json.dumps(pinfo["extra_body"]))
+        if "timeout_seconds" in pinfo:
+            touched_fields["timeout_seconds"] = float(pinfo["timeout_seconds"])
     if cleaned_url is not None:
         touched_fields["base_url"] = cleaned_url
     if cleaned_model is not None:
@@ -1777,6 +1800,7 @@ def apply_install(
     classifier_config_path: Path | None = None,
     openrouter_fallback_path: Path | None = None,
     explicit_fallback: bool = False,
+    clear_fallbacks: bool = False,
     topology_file_path: Path | None = None,
     custom_rules_file_path: Path | None = None,
     preset: str | None = None,
@@ -1797,6 +1821,10 @@ def apply_install(
     effective_src = hook_src_path if hook_src_path is not None else default_hook_src_path()
     if not effective_src.is_file():
         raise FileNotFoundError(f"Hook source missing: {effective_src}")
+    if clear_fallbacks and (explicit_fallback or fallback_api_key is not None):
+        raise ValueError(
+            "--clear-fallbacks cannot be combined with --fallback-file or --fallback-api-key-env."
+        )
     if preset is not None and preset not in PROVIDER_PRESETS:
         raise ValueError(
             f"Unknown preset {preset!r} (choose from: {', '.join(PROVIDER_PRESETS.keys())})"
@@ -1890,11 +1918,18 @@ def apply_install(
                 "Initializing a new config.json requires --preset or both --base-url and --model."
             )
 
-        if explicit_fallback:
+        if clear_fallbacks:
+            merge_fb = False
+        elif explicit_fallback:
             merge_fb = True
         else:
+            ignore_default_fb = (
+                isinstance(loaded_base, dict)
+                and loaded_base.get("ignore_default_fallback_file") is True
+            )
             merge_fb = bool(
-                loaded_base is not None
+                not ignore_default_fb
+                and loaded_base is not None
                 and classifier_config_path is not None
                 and openrouter_fallback_path is not None
                 and openrouter_fallback_path.is_file()
@@ -1909,17 +1944,24 @@ def apply_install(
             or merge_fb
             or merge_topo
             or merge_custom_rules
+            or clear_fallbacks
         )
 
         if merge_fb and openrouter_fallback_path is None:
             raise FileNotFoundError(
                 f"Fallback provider file missing: {openrouter_fallback_path}"
             )
-        if (merge_fb or merge_topo or merge_custom_rules or wants_primary_update) and classifier_config_path is None:
+        if (
+            merge_fb
+            or merge_topo
+            or merge_custom_rules
+            or wants_primary_update
+            or clear_fallbacks
+        ) and classifier_config_path is None:
             raise FileNotFoundError(
                 f"Classifier config missing: {classifier_config_path}"
             )
-        if (merge_fb or merge_topo or merge_custom_rules) and loaded_base is None:
+        if (merge_fb or merge_topo or merge_custom_rules or clear_fallbacks) and loaded_base is None:
             raise FileNotFoundError(
                 f"Classifier config missing: {classifier_config_path}"
             )
@@ -1973,7 +2015,31 @@ def apply_install(
             new_cfg = working_cfg
 
         fallback_summary: dict[str, Any] = {"merged": False}
-        if should_merge_fallback and openrouter_fallback_path is not None:
+        if clear_fallbacks:
+            if working_cfg is None:
+                raise ValueError(
+                    f"Classifier config must be a JSON object: {classifier_config_path}"
+                )
+            working_cfg = json.loads(json.dumps(working_cfg))
+            prev_fb_count = (
+                len(working_cfg.get("fallback_providers", []))
+                if isinstance(working_cfg.get("fallback_providers"), list)
+                else 0
+            )
+            working_cfg["fallback_providers"] = []
+            if (
+                isinstance(working_cfg.get("providers"), list)
+                and len(working_cfg["providers"]) > 1
+            ):
+                working_cfg["providers"] = [working_cfg["providers"][0]]
+            working_cfg["ignore_default_fallback_file"] = True
+            fallback_summary = {
+                "merged": False,
+                "cleared": True,
+                "removed_fallback_count": prev_fb_count,
+            }
+            new_cfg = working_cfg
+        elif should_merge_fallback and openrouter_fallback_path is not None:
             if working_cfg is None:
                 raise ValueError(
                     f"Classifier config must be a JSON object: {classifier_config_path}"
@@ -1983,6 +2049,8 @@ def apply_install(
                 fb_data = dict(fb_data)
                 fb_data["api_key"] = fallback_api_key
             working_cfg, fallback_summary = build_updated_classifier_config(working_cfg, fb_data)
+            if explicit_fallback:
+                working_cfg.pop("ignore_default_fallback_file", None)
             new_cfg = working_cfg
 
         topology_summary: dict[str, Any] = {"merged": False}
@@ -3405,6 +3473,8 @@ def _format_apply_text(res: dict[str, Any]) -> str:
         lines.append(
             f"fallback: merged {fb['fallback_name']} ({fb['fallback_model']} @ {fb['fallback_base_url']})"
         )
+    elif fb.get("cleared"):
+        lines.append("fallback: cleared all fallback providers")
     tp = res.get("topology_summary") or {}
     if tp.get("merged"):
         lines.append(f"topology: updated keys={','.join(tp.get('updated_keys', []))}")
@@ -3455,7 +3525,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--preset",
         choices=tuple(PROVIDER_PRESETS.keys()),
-        help="Initialize or update primary provider from a built-in preset (deepseek, openrouter, openai, local).",
+        help="Initialize or update primary provider from a built-in preset (deepseek, openrouter, openai, vercel, local).",
     )
     p.add_argument("--base-url", metavar="URL", help="Set or override primary provider OpenAI-compatible base URL.")
     p.add_argument("--model", metavar="MODEL", help="Set or override primary provider model name.")
@@ -3464,6 +3534,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-key", action="store_true", help="Prompt interactively for API key(s) with hidden TTY input (refuses non-TTY).")
     p.add_argument("--fallback-file", metavar="FILE", help="Merge a fallback provider JSON file into config.json.")
     p.add_argument("--fallback-api-key-env", metavar="ENV_NAME", help="Read fallback provider API key from an environment variable for --fallback-file.")
+    p.add_argument("--clear-fallbacks", action="store_true", help="Clear all configured fallback providers and stop auto-importing default openrouter-fallback.json.")
     p.add_argument("--topology-file", metavar="FILE", help="Merge a workstation topology JSON file into config.json.")
     p.add_argument("--custom-rules-file", metavar="FILE", help="Merge custom_rules JSON ({allow, soft_deny, hard_deny}) into config.json.")
     p.add_argument("--backup-root", metavar="DIR", help="Override backup directory root.")
@@ -3608,6 +3679,7 @@ def main(argv: list[str] | None = None) -> int:
             args.prompt_key,
             args.fallback_file,
             args.fallback_api_key_env,
+            args.clear_fallbacks,
             args.topology_file,
             args.custom_rules_file,
         )
@@ -3636,6 +3708,10 @@ def main(argv: list[str] | None = None) -> int:
     primary_api_key: str | None = None
     fallback_api_key: str | None = None
     try:
+        if args.clear_fallbacks and (args.fallback_file or args.fallback_api_key_env):
+            raise ValueError(
+                "--clear-fallbacks cannot be combined with --fallback-file or --fallback-api-key-env."
+            )
         if args.api_key_env:
             primary_api_key = _resolve_api_key_from_env(
                 args.api_key_env, flag_name="--api-key-env"
@@ -3749,6 +3825,7 @@ def main(argv: list[str] | None = None) -> int:
             classifier_config_path=install_cfg_path,
             openrouter_fallback_path=fb_path,
             explicit_fallback=bool(args.fallback_file),
+            clear_fallbacks=bool(args.clear_fallbacks),
             topology_file_path=topo_path,
             custom_rules_file_path=custom_rules_path,
             preset=args.preset,

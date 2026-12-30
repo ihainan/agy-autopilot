@@ -410,6 +410,12 @@ SECRET_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
+            r"(?<![A-Za-z0-9])(vck_[A-Za-z0-9_-]{5})[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"
+        ),
+        r"\1***",
+    ),
+    (
+        re.compile(
             r"(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{5})[A-Za-z0-9]{12,}(?![A-Za-z0-9_-])"
         ),
         r"\1***",
@@ -7929,6 +7935,11 @@ def handle_post_tool_use(
 # ---------------------------------------------------------------------------
 
 
+_MARKDOWN_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*(\{[\s\S]*\})\s*```\s*$", re.IGNORECASE
+)
+
+
 def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for k, v in pairs:
@@ -8110,6 +8121,11 @@ def _call_layer3_llm_sync(
     content = message.get("content")
     if not isinstance(content, str) or content.strip() == "":
         raise ValueError("LLM response content is empty or whitespace")
+
+    if content.lstrip().startswith("```"):
+        fence_match = _MARKDOWN_JSON_FENCE_RE.match(content)
+        if fence_match:
+            content = fence_match.group(1)
 
     parsed = json.loads(content, object_pairs_hook=_no_duplicate_keys_hook)
     if not isinstance(parsed, dict):

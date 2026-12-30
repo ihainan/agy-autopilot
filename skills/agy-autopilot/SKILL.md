@@ -33,7 +33,7 @@ Run the read-only status check first:
 python3 ~/.agents/skills/agy-autopilot/scripts/install.py --status --json
 ```
 
-> **Note for first-time setup**: Before `agy-autopilot` is installed, `--status --json` returning `"overall": "WARN"` with process exit code `1` is **normal and expected**. Parse the JSON payload (`installed`, `config_exists`, `providers`, `detected_env_keys`) and continue directly to Step 2 instead of stopping on exit code `1`. `detected_env_keys` reports **only variable names** from `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` — never secret values.
+> **Note for first-time setup**: Before `agy-autopilot` is installed, `--status --json` returning `"overall": "WARN"` with process exit code `1` is **normal and expected**. Parse the JSON payload (`installed`, `config_exists`, `settings_ask_count`, `providers`, `detected_env_keys`) and continue directly to Step 2 instead of stopping on exit code `1`. `detected_env_keys` reports **only variable names** from `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY`, `VERCEL_API_KEY` — never secret values.
 
 #### Step 2: Gather Preferences with Concise Questions
 
@@ -44,8 +44,10 @@ Ask the user only what is needed, making **zero assumptions** about private host
      - `deepseek` (`https://api.deepseek.com`, `deepseek-chat`, thinking disabled)
      - `openrouter` (`https://openrouter.ai/api/v1`, `deepseek/deepseek-chat-v3-0324`, reasoning disabled)
      - `openai` (`https://api.openai.com/v1`, `gpt-4.1-mini`)
+     - `vercel` (`https://ai-gateway.vercel.sh/v1`, `deepseek/deepseek-v4.1-flash`, `AI_GATEWAY_API_KEY` / `VERCEL_API_KEY`, per-request Zero Data Retention `providerOptions.gateway.zeroDataRetention: true` and `reasoning.enabled: false` enabled by default, `timeout_seconds: 4.5`)
      - `local` (`http://127.0.0.1:8000/v1`, `local-model`, no API key required — override with `--base-url` and `--model`, e.g. Ollama `http://127.0.0.1:11434/v1`)
    - Or any custom OpenAI-compatible endpoint (`--base-url URL --model MODEL`).
+   - If the user is switching to a Zero Data Retention (ZDR) provider such as `--preset vercel` from a prior setup that had non-ZDR fallback providers (or `openrouter-fallback.json`), recommend passing `--clear-fallbacks` to clear `fallback_providers` and record `"ignore_default_fallback_file": true` in `config.json` (without modifying `openrouter-fallback.json` on disk) so future bare upgrades do not silently re-import it while `--rollback` remains lossless.
    - If `detected_env_keys` from Step 1 is non-empty, mention the detected variable name(s) and ask whether to reuse them directly via `--api-key-env <ENV_NAME>`.
    - **CRITICAL WARNING TO INCLUDE IN YOUR QUESTION**: Explicitly remind the user **never to type or paste a plaintext API key into the chat box**. `install.py` intentionally rejects `--api-key` plaintext flags and only accepts `--api-key-env`, `--api-key-file` (`0600`, `O_NOFOLLOW`), or interactive terminal `--prompt-key`.
 
@@ -62,6 +64,16 @@ If the user provided topology or custom rules, write **secret-free** JSON files 
 - `/tmp/agy-autopilot-setup/custom_rules.json` (only `allow`, `soft_deny`, `hard_deny` string lists)
 - Optional `/tmp/agy-autopilot-setup/fallback.json` (leave `api_key` omitted or empty; inject via `--fallback-api-key-env` or `--prompt-key`)
 
+#### Mandatory Pre-Apply Notice: Existing Rules Preservation, `permissions.ask` Clearing Warning & Backup/Restore
+
+Before running `install.py` (or handing the apply command to the user in Step 4), **always inspect `settings_ask_count` from Step 1's `--status --json`** and explicitly communicate all three points below:
+
+1. **What is preserved intact**: all non-permission `settings.json` keys, all existing `permissions.allow` rules, all user `permissions.deny` rules (only upgrading legacy non-RE2 git force-push regexes and adding hook self-protection), and all other hooks in `hooks.json`.
+2. **What changes (`permissions.ask`)**: if `settings_ask_count > 0`, explicitly warn the user that their existing `N` static `permissions.ask` rule(s) will be cleared to `[]` — Antigravity evaluates `settings.json` after `PreToolUse` returns `allow`, so leftover static `ask` rules would still trigger confirmation popups.
+3. **Automatic backup & two lossless recovery options**: `install.py` automatically creates a SHA-256-verified backup snapshot under `~/.config/agy-autopilot/backups/<timestamp>-agy-autopilot/` before writing any file. The user can recover anytime via:
+   - `--uninstall`: surgically removes injected rules while preserving post-install settings/hooks **and** restores the original pre-install `permissions.ask` rules from the initial backup **when `permissions.ask` is still empty (`[]`) and the initial backup under `~/.config/agy-autopilot/backups/` is present** (never overwriting custom `ask` rules manually added after installation; preview `would_restore_ask_count` via `--uninstall --dry-run`); or
+   - `--rollback <backup-dir>`: full atomic snapshot restore from `manifest.json`.
+
 #### Step 4: Execute Safely by Boundary + Run `--verify`
 
 Choose the appropriate branch based on where the API key lives and whether Layer 2A self-protection is already active. Include `--topology-file` / `--custom-rules-file` flags only if you created those files in Step 3.
@@ -72,6 +84,12 @@ Choose the appropriate branch based on where the API key lives and whether Layer
      python3 ~/.agents/skills/agy-autopilot/scripts/install.py \
        --preset deepseek --api-key-env DEEPSEEK_API_KEY \
        --verify --dry-run
+     ```
+     Or for Vercel AI Gateway with per-request Zero Data Retention (add `--clear-fallbacks` when migrating away from non-ZDR fallbacks):
+     ```bash
+     python3 ~/.agents/skills/agy-autopilot/scripts/install.py \
+       --preset vercel --api-key-env AI_GATEWAY_API_KEY \
+       --clear-fallbacks --verify --dry-run
      ```
      Or for a keyless local model (for example Ollama):
      ```bash

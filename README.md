@@ -31,7 +31,7 @@ npx skills add -g ihainan/agy-autopilot --skill agy-autopilot
 Use the agy-autopilot skill to interactively configure and enable intent-aware Auto Mode
 ```
 
-The agent will inspect your environment (`--status`), guide you through selecting a classifier provider preset (`deepseek`, `openrouter`, `openai`, `local`, or any OpenAI-compatible endpoint) plus optional workstation topology or custom rules, inject credentials safely via environment variable (`--api-key-env`) or hidden interactive TTY prompt (`--prompt-key`, never in chat or shell history), run a live `--verify` connectivity and 3-state JSON verdict check before touching `hooks.json` or `settings.json`, write `0600` `~/.config/agy-autopilot/config.json`, and activate the hooks.
+The agent will inspect your environment (`--status`), guide you through selecting a classifier provider preset (`deepseek`, `openrouter`, `openai`, `vercel`, `local`, or any OpenAI-compatible endpoint) plus optional workstation topology or custom rules, explain what existing rules are preserved or backed up, inject credentials safely via environment variable (`--api-key-env`) or hidden interactive TTY prompt (`--prompt-key`, never in chat or shell history), run a live `--verify` connectivity and 3-state JSON verdict check before touching `hooks.json` or `settings.json`, write `0600` `~/.config/agy-autopilot/config.json`, and activate the hooks.
 
 ### Option 2: Command-Line Setup (`install.py`)
 
@@ -42,9 +42,14 @@ git clone https://github.com/ihainan/agy-autopilot.git
 cd agy-autopilot
 
 # First-time setup using a built-in preset + env var key + live connectivity verification
-# Built-in presets: deepseek, openrouter, openai, local
+# Built-in presets: deepseek, openrouter, openai, vercel, local
 python3 install.py --preset deepseek --api-key-env DEEPSEEK_API_KEY --verify --dry-run
 python3 install.py --preset deepseek --api-key-env DEEPSEEK_API_KEY --verify
+
+# Or Vercel AI Gateway with per-request Zero Data Retention (ZDR: zeroDataRetention=true,
+# reasoning.enabled=false, deepseek/deepseek-v4.1-flash, timeout_seconds=4.5).
+# Accepts AI_GATEWAY_API_KEY or VERCEL_API_KEY; pass --clear-fallbacks when switching from non-ZDR fallbacks.
+python3 install.py --preset vercel --api-key-env AI_GATEWAY_API_KEY --clear-fallbacks --verify
 
 # Or prompt securely for the API key in an interactive terminal (hidden input, refuses non-TTY)
 python3 install.py --preset openrouter --prompt-key --verify
@@ -68,6 +73,8 @@ python3 install.py --uninstall
 ```
 
 > **Zero-leakage key handling**: `install.py` intentionally rejects `--api-key` plaintext CLI flags so credentials must be supplied via `--api-key-env ENV_NAME`, `--api-key-file FILE` (`0600` regular file, opened with `O_NOFOLLOW`), or `--prompt-key` (interactive TTY hidden `getpass` input only) rather than command-line arguments.
+
+> **Existing rules preservation, backup & lossless recovery**: Before modifying any file, `install.py` creates a SHA-256-verified snapshot under `~/.config/agy-autopilot/backups/<timestamp>-agy-autopilot/`. All non-permission `settings.json` keys, existing `permissions.allow` rules, user `permissions.deny` rules (upgrading legacy non-RE2 force-push regexes and adding self-protection), and other hooks in `hooks.json` are preserved intact. Existing static `permissions.ask` rules are cleared to `[]` so `PreToolUse` owns intent decisions, and can be restored anytime via surgical `python3 install.py --uninstall` (which keeps your post-install settings/hooks and restores the original pre-install `permissions.ask` rules from the initial backup when `permissions.ask` is still empty (`[]`) and the initial backup under `~/.config/agy-autopilot/backups/` is present — never overwriting custom `ask` rules added post-install; preview `would_restore_ask_count` via `--uninstall --dry-run`) or full `python3 install.py --rollback <backup-dir>`.
 
 If you are upgrading from an older `agent-kit` installation (`~/.config/agent-kit/local/agy-classifier.json` and `agy-3layer-classifier` in `hooks.json`), `install.py` automatically imports your legacy config into `~/.config/agy-autopilot/config.json` (`0600`) **only when `config.json` does not yet exist**, removes the legacy hook entry and script to prevent double LLM calls, and records everything in `manifest.json` for one-command rollback.
 
